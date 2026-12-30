@@ -88,12 +88,17 @@ class EnfiladeClient(
         return parseTracks(JSONObject(resp).optJSONArray("tracks") ?: JSONArray())
     }
 
-    fun issueStreamUrl(trackId: String): String? {
+    fun issueStreamUrl(trackId: String, codec: String = ""): String? {
         val resp = request("POST", "/api/v1/tracks/$trackId/stream-token") ?: return null
         val token = JSONObject(resp).optString("stream_token")
         if (token.isEmpty()) return null
         val cleanBase = baseUrl.trimEnd('/')
-        return "$cleanBase/api/v1/tracks/$trackId/stream?st=$token&mode=direct"
+        // Android stock ExoPlayer lacks an ALAC decoder; request lossless FLAC transcode.
+        return if (codec.equals("alac", ignoreCase = true)) {
+            "$cleanBase/api/v1/tracks/$trackId/stream?st=$token&mode=transcode&codec=flac"
+        } else {
+            "$cleanBase/api/v1/tracks/$trackId/stream?st=$token&mode=direct"
+        }
     }
 
     private fun parseTracks(items: JSONArray): List<TrackDto> = buildList(items.length()) {

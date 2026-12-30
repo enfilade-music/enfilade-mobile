@@ -175,7 +175,7 @@ private fun EnfiladeApp() {
         positionMs = 0L
         durationMs = target.durationMs
         scope.launch {
-            val url = withContext(Dispatchers.IO) { client.issueStreamUrl(target.id) } ?: return@launch
+            val url = withContext(Dispatchers.IO) { client.issueStreamUrl(target.id, target.codec) } ?: return@launch
             val item = MediaItem.Builder()
                 .setMediaId(target.id)
                 .setUri(url)
