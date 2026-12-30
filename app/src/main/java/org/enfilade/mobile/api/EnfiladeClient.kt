@@ -95,7 +95,7 @@ class EnfiladeClient(
             if (next.isNullOrEmpty()) break
             cursor = next
         }
-        return all
+        return all.distinctBy { it.id }
     }
 
     fun listAllAlbums(pageSize: Int = 200, maxPages: Int = 20): List<AlbumDto> {
@@ -122,7 +122,7 @@ class EnfiladeClient(
             if (next.isEmpty()) break
             cursor = next
         }
-        return all
+        return all.distinctBy { it.id }
     }
 
     fun getAlbumTracks(albumId: String): List<TrackDto> {
