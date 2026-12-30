@@ -125,9 +125,10 @@ private fun EnfiladeApp() {
     val scope = rememberCoroutineScope()
     val client = remember { EnfiladeClient() }
     val queueEngine = remember { QueueEngine() }
+    val prefs = remember(context) { context.getSharedPreferences("enfilade_prefs", android.content.Context.MODE_PRIVATE) }
 
-    var serverUrl by remember { mutableStateOf("http://127.0.0.1:8081") }
-    var username by remember { mutableStateOf("") }
+    var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "http://127.0.0.1:8081") ?: "http://127.0.0.1:8081") }
+    var username by remember { mutableStateOf(prefs.getString("username", "admin") ?: "admin") }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var authed by remember { mutableStateOf(false) }
@@ -309,6 +310,10 @@ private fun EnfiladeApp() {
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) { client.login(username.trim(), password) }
                         if (ok) {
+                            prefs.edit()
+                                .putString("server_url", client.baseUrl)
+                                .putString("username", username.trim())
+                                .apply()
                             password = ""
                             val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
                                 client.listAllAlbums() to client.listAllTracks()
@@ -317,7 +322,7 @@ private fun EnfiladeApp() {
                             tracks = loadedTracks
                             authed = true
                         } else {
-                            error = "Login failed. Check URL and credentials."
+                            error = client.lastError ?: "Login failed. Check URL and credentials."
                         }
                     }
                 },

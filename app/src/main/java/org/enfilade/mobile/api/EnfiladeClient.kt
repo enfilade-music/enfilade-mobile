@@ -37,7 +37,11 @@ class EnfiladeClient(
     @Volatile var refreshToken: String = ""
         private set
 
+    @Volatile var lastError: String? = null
+        private set
+
     fun login(username: String, password: String): Boolean {
+        lastError = null
         val body = JSONObject()
             .put("username", username)
             .put("password", password)
@@ -213,12 +217,25 @@ class EnfiladeClient(
                 return request(method, path, body, auth, retried = true)
             }
             if (code !in 200..299) {
+                val errBody = runCatching {
+                    BufferedReader(InputStreamReader(conn.errorStream ?: conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                }.getOrDefault("")
+                val msg = runCatching {
+                    val o = JSONObject(errBody)
+                    listOf(o.optString("code"), o.optString("detail").ifEmpty { o.optString("title") })
+                        .filter { it.isNotEmpty() }
+                        .joinToString(": ")
+                }.getOrDefault("")
+                lastError = "HTTP $code${if (msg.isNotEmpty()) " ($msg)" else ""}"
                 return null
             }
             if (code == 204) {
                 return ""
             }
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+        } catch (e: Exception) {
+            lastError = "${e.javaClass.simpleName}: ${e.message}"
+            null
         } finally {
             conn.disconnect()
         }
