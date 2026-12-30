@@ -1,0 +1,172 @@
+package org.enfilade.mobile.api
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+data class TrackDto(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val albumTitle: String,
+    val durationMs: Long,
+    val codec: String,
+)
+
+data class AlbumDto(
+    val id: String,
+    val title: String,
+    val artistName: String,
+    val trackCount: Int,
+)
+
+/**
+ * Minimal /api/v1 client using JDK HttpURLConnection and org.json (zero extra dependencies).
+ * Follows the enfilade-spec OpenAPI 3.1 contract.
+ */
+class EnfiladeClient(
+    @Volatile var baseUrl: String = "http://10.0.2.2:8080",
+) {
+    @Volatile var accessToken: String = ""
+        private set
+
+    @Volatile var refreshToken: String = ""
+        private set
+
+    fun login(username: String, password: String): Boolean {
+        val body = JSONObject()
+            .put("username", username)
+            .put("password", password)
+            .put("device_name", "enfilade-android")
+            .put("platform", "android")
+            .put("client_name", "enfilade-mobile")
+            .put("client_version", "0.1.0")
+
+        val resp = request("POST", "/api/v1/auth/login", body.toString(), auth = false)
+            ?: return false
+        val json = JSONObject(resp)
+        accessToken = json.optString("access_token")
+        refreshToken = json.optString("refresh_token")
+        return accessToken.isNotEmpty()
+    }
+
+    fun listAlbums(limit: Int = 100): List<AlbumDto> {
+        val resp = request("GET", "/api/v1/albums?limit=$limit") ?: return emptyList()
+        val items = JSONObject(resp).optJSONArray("items") ?: JSONArray()
+        return buildList(items.length()) {
+            for (i in 0 until items.length()) {
+                val o = items.getJSONObject(i)
+                add(
+                    AlbumDto(
+                        id = o.getString("id"),
+                        title = o.getString("title"),
+                        artistName = o.optString("artist_name", "Unknown Artist"),
+                        trackCount = o.optInt("track_count", 0),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun listTracks(limit: Int = 100): List<TrackDto> {
+        val resp = request("GET", "/api/v1/tracks?limit=$limit") ?: return emptyList()
+        return parseTracks(JSONObject(resp).optJSONArray("items") ?: JSONArray())
+    }
+
+    fun searchTracks(query: String): List<TrackDto> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val resp = request("GET", "/api/v1/search?q=$encoded&limit=50") ?: return emptyList()
+        return parseTracks(JSONObject(resp).optJSONArray("tracks") ?: JSONArray())
+    }
+
+    fun issueStreamUrl(trackId: String): String? {
+        val resp = request("POST", "/api/v1/tracks/$trackId/stream-token") ?: return null
+        val token = JSONObject(resp).optString("stream_token")
+        if (token.isEmpty()) return null
+        val cleanBase = baseUrl.trimEnd('/')
+        return "$cleanBase/api/v1/tracks/$trackId/stream?st=$token&mode=direct"
+    }
+
+    private fun parseTracks(items: JSONArray): List<TrackDto> = buildList(items.length()) {
+        for (i in 0 until items.length()) {
+            val o = items.getJSONObject(i)
+            val artistsArr = o.optJSONArray("artists")
+            val artist = if (artistsArr != null && artistsArr.length() > 0) {
+                (0 until artistsArr.length()).joinToString(", ") { artistsArr.getString(it) }
+            } else {
+                "Unknown Artist"
+            }
+            val files = o.optJSONArray("files")
+            val codec = if (files != null && files.length() > 0) {
+                files.getJSONObject(0).optString("codec", "")
+            } else {
+                ""
+            }
+            add(
+                TrackDto(
+                    id = o.getString("id"),
+                    title = o.getString("title"),
+                    artist = artist,
+                    albumTitle = o.optString("album_title", ""),
+                    durationMs = o.optLong("duration_ms", 0L),
+                    codec = codec,
+                ),
+            )
+        }
+    }
+
+    private fun tryRefresh(): Boolean {
+        if (refreshToken.isEmpty()) return false
+        val body = JSONObject().put("refresh_token", refreshToken).toString()
+        val resp = request("POST", "/api/v1/auth/refresh", body, auth = false, retried = true)
+            ?: return false
+        val json = JSONObject(resp)
+        accessToken = json.optString("access_token")
+        refreshToken = json.optString("refresh_token")
+        return accessToken.isNotEmpty()
+    }
+
+    private fun request(
+        method: String,
+        path: String,
+        body: String? = null,
+        auth: Boolean = true,
+        retried: Boolean = false,
+    ): String? {
+        val url = URL(baseUrl.trimEnd('/') + path)
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            if (auth && accessToken.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+            if (body != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+        }
+        return try {
+            if (body != null) {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            if (code == 401 && auth && !retried && tryRefresh()) {
+                return request(method, path, body, auth, retried = true)
+            }
+            if (code !in 200..299) {
+                return null
+            }
+            if (code == 204) {
+                return ""
+            }
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
