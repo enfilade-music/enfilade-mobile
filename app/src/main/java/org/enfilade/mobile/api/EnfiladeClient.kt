@@ -72,9 +72,53 @@ class EnfiladeClient(
         }
     }
 
-    fun listTracks(limit: Int = 100): List<TrackDto> {
-        val resp = request("GET", "/api/v1/tracks?limit=$limit") ?: return emptyList()
-        return parseTracks(JSONObject(resp).optJSONArray("items") ?: JSONArray())
+    fun listTracks(limit: Int = 200, cursor: String = ""): Pair<List<TrackDto>, String?> {
+        val cParam = if (cursor.isNotEmpty()) "&cursor=${URLEncoder.encode(cursor, "UTF-8")}" else ""
+        val resp = request("GET", "/api/v1/tracks?limit=$limit$cParam") ?: return emptyList<TrackDto>() to null
+        val json = JSONObject(resp)
+        val tracks = parseTracks(json.optJSONArray("items") ?: JSONArray())
+        val hasMore = json.optBoolean("has_more", false)
+        val next = if (hasMore) json.optString("next_cursor").ifEmpty { null } else null
+        return tracks to next
+    }
+
+    fun listAllTracks(pageSize: Int = 200, maxPages: Int = 20): List<TrackDto> {
+        val all = mutableListOf<TrackDto>()
+        var cursor = ""
+        for (page in 0 until maxPages) {
+            val (items, next) = listTracks(pageSize, cursor)
+            all.addAll(items)
+            if (next.isNullOrEmpty()) break
+            cursor = next
+        }
+        return all
+    }
+
+    fun listAllAlbums(pageSize: Int = 200, maxPages: Int = 20): List<AlbumDto> {
+        val all = mutableListOf<AlbumDto>()
+        var cursor = ""
+        for (page in 0 until maxPages) {
+            val cParam = if (cursor.isNotEmpty()) "&cursor=${URLEncoder.encode(cursor, "UTF-8")}" else ""
+            val resp = request("GET", "/api/v1/albums?limit=$pageSize$cParam") ?: break
+            val json = JSONObject(resp)
+            val items = json.optJSONArray("items") ?: JSONArray()
+            for (i in 0 until items.length()) {
+                val o = items.getJSONObject(i)
+                all.add(
+                    AlbumDto(
+                        id = o.getString("id"),
+                        title = o.getString("title"),
+                        artistName = o.optString("artist_name", "Unknown Artist"),
+                        trackCount = o.optInt("track_count", 0),
+                    ),
+                )
+            }
+            if (!json.optBoolean("has_more", false)) break
+            val next = json.optString("next_cursor")
+            if (next.isEmpty()) break
+            cursor = next
+        }
+        return all
     }
 
     fun getAlbumTracks(albumId: String): List<TrackDto> {

@@ -68,6 +68,8 @@ import org.enfilade.mobile.api.AlbumDto
 import org.enfilade.mobile.api.EnfiladeClient
 import org.enfilade.mobile.api.TrackDto
 import org.enfilade.mobile.playback.EnfiladeMediaService
+import org.enfilade.mobile.player.QueueEngine
+import org.enfilade.mobile.player.QueueItem
 
 private val EnfiladeDarkColors = darkColorScheme(
     primary = Color(0xFF6AA6FF),
@@ -84,6 +86,17 @@ private enum class Tab(val label: String) {
     Albums("Albums"),
     Tracks("Tracks"),
     Search("Search"),
+}
+
+private enum class TrackSort(val label: String) {
+    Artist("Artist"),
+    Title("Title"),
+    Album("Album"),
+}
+
+private enum class AlbumSort(val label: String) {
+    Artist("Artist"),
+    Title("Title"),
 }
 
 private fun formatTime(ms: Long): String {
@@ -111,6 +124,7 @@ private fun EnfiladeApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val client = remember { EnfiladeClient() }
+    val queueEngine = remember { QueueEngine() }
 
     var serverUrl by remember { mutableStateOf("http://127.0.0.1:8081") }
     var username by remember { mutableStateOf("") }
@@ -121,11 +135,14 @@ private fun EnfiladeApp() {
 
     var tab by remember { mutableStateOf(Tab.Albums) }
     var albums by remember { mutableStateOf<List<AlbumDto>>(emptyList()) }
+    var albumSort by remember { mutableStateOf(AlbumSort.Artist) }
     var selectedAlbum by remember { mutableStateOf<AlbumDto?>(null) }
     var albumTracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
     var tracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
+    var trackSort by remember { mutableStateOf(TrackSort.Artist) }
     var search by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
+    var activeQueueTracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
 
     var nowPlaying by remember { mutableStateOf<TrackDto?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -133,44 +150,24 @@ private fun EnfiladeApp() {
     var durationMs by remember { mutableLongStateOf(0L) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
 
-    DisposableEffect(context) {
-        val token = SessionToken(context, ComponentName(context, EnfiladeMediaService::class.java))
-        val future = MediaController.Builder(context, token).buildAsync()
-        future.addListener({ controller = future.get() }, MoreExecutors.directExecutor())
-        onDispose { MediaController.releaseFuture(future) }
-    }
-
-    // Track MediaController state & live progress.
-    DisposableEffect(controller) {
-        val c = controller ?: return@DisposableEffect onDispose {}
-        val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-            }
-
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                val id = mediaItem?.mediaId ?: return
-                val match = (albumTracks + tracks + searchResults).firstOrNull { it.id == id }
-                if (match != null) nowPlaying = match
-            }
-        }
-        c.addListener(listener)
-        onDispose { c.removeListener(listener) }
-    }
-
-    LaunchedEffect(controller, isPlaying) {
-        val c = controller ?: return@LaunchedEffect
-        while (true) {
-            positionMs = c.currentPosition.coerceAtLeast(0L)
-            val d = c.duration
-            if (d > 0L) durationMs = d
-            delay(if (isPlaying) 400L else 1000L)
+    val sortedAlbums = remember(albums, albumSort) {
+        when (albumSort) {
+            AlbumSort.Artist -> albums.sortedWith(compareBy({ it.artistName.lowercase() }, { it.title.lowercase() }))
+            AlbumSort.Title -> albums.sortedBy { it.title.lowercase() }
         }
     }
 
-    fun playFromList(list: List<TrackDto>, startIndex: Int) {
+    val sortedTracks = remember(tracks, trackSort) {
+        when (trackSort) {
+            TrackSort.Artist -> tracks.sortedWith(compareBy({ it.artist.lowercase() }, { it.albumTitle.lowercase() }, { it.title.lowercase() }))
+            TrackSort.Title -> tracks.sortedBy { it.title.lowercase() }
+            TrackSort.Album -> tracks.sortedWith(compareBy({ it.albumTitle.lowercase() }, { it.artist.lowercase() }, { it.title.lowercase() }))
+        }
+    }
+
+    fun startTrackAtIndex(list: List<TrackDto>, index: Int) {
         val c = controller ?: return
-        val target = list.getOrNull(startIndex) ?: return
+        val target = list.getOrNull(index) ?: return
         nowPlaying = target
         positionMs = 0L
         durationMs = target.durationMs
@@ -190,6 +187,62 @@ private fun EnfiladeApp() {
             c.setMediaItem(item)
             c.prepare()
             c.play()
+        }
+    }
+
+    fun playFromList(list: List<TrackDto>, startIndex: Int) {
+        activeQueueTracks = list
+        queueEngine.load(list.map { QueueItem(it.id, it.title, it.artist, it.durationMs) }, startIndex)
+        startTrackAtIndex(list, startIndex)
+    }
+
+    fun playNextInQueue() {
+        if (queueEngine.next()) {
+            startTrackAtIndex(activeQueueTracks, queueEngine.currentIndex)
+        }
+    }
+
+    fun playPrevInQueue() {
+        if (queueEngine.previous(positionMs)) {
+            startTrackAtIndex(activeQueueTracks, queueEngine.currentIndex)
+        } else {
+            controller?.seekTo(0L)
+            positionMs = 0L
+        }
+    }
+
+    DisposableEffect(context) {
+        val token = SessionToken(context, ComponentName(context, EnfiladeMediaService::class.java))
+        val future = MediaController.Builder(context, token).buildAsync()
+        future.addListener({ controller = future.get() }, MoreExecutors.directExecutor())
+        onDispose { MediaController.releaseFuture(future) }
+    }
+
+    // Track MediaController state & auto-advance queue on track end.
+    DisposableEffect(controller) {
+        val c = controller ?: return@DisposableEffect onDispose {}
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) {
+                    playNextInQueue()
+                }
+            }
+        }
+        c.addListener(listener)
+        onDispose { c.removeListener(listener) }
+    }
+
+    LaunchedEffect(controller, isPlaying) {
+        val c = controller ?: return@LaunchedEffect
+        while (true) {
+            positionMs = c.currentPosition.coerceAtLeast(0L)
+            val d = c.duration
+            if (d > 0L) durationMs = d
+            delay(if (isPlaying) 400L else 1000L)
         }
     }
 
@@ -258,7 +311,7 @@ private fun EnfiladeApp() {
                         if (ok) {
                             password = ""
                             val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
-                                client.listAlbums(200) to client.listTracks(200)
+                                client.listAllAlbums() to client.listAllTracks()
                             }
                             albums = loadedAlbums
                             tracks = loadedTracks
@@ -284,6 +337,8 @@ private fun EnfiladeApp() {
                         isPlaying = isPlaying,
                         positionMs = positionMs,
                         durationMs = durationMs.coerceAtLeast(np.durationMs),
+                        onPrev = { playPrevInQueue() },
+                        onNext = { playNextInQueue() },
                         onTogglePlay = {
                             val c = controller ?: return@MiniPlayerBar
                             if (c.isPlaying) c.pause() else c.play()
@@ -324,14 +379,32 @@ private fun EnfiladeApp() {
                     if (album == null) {
                         Column(modifier = Modifier.fillMaxSize()) {
                             Spacer(Modifier.height(12.dp))
-                            Text(
-                                "Albums (${albums.size})",
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "Albums (${sortedAlbums.size})",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = {
+                                        albumSort = if (albumSort == AlbumSort.Artist) AlbumSort.Title else AlbumSort.Artist
+                                    }) {
+                                        Text("Sort: ${albumSort.label}")
+                                    }
+                                    if (tracks.isNotEmpty()) {
+                                        Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
+                                            Text("Shuffle")
+                                        }
+                                    }
+                                }
+                            }
                             Spacer(Modifier.height(10.dp))
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(albums, key = { it.id }) { al ->
+                                items(sortedAlbums, key = { it.id }) { al ->
                                     Card(
                                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                                         shape = RoundedCornerShape(12.dp),
@@ -408,16 +481,38 @@ private fun EnfiladeApp() {
                 Tab.Tracks -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         Spacer(Modifier.height(12.dp))
-                        Text(
-                            "Tracks (${tracks.size})",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "Tracks (${sortedTracks.size})",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(onClick = {
+                                    trackSort = when (trackSort) {
+                                        TrackSort.Artist -> TrackSort.Title
+                                        TrackSort.Title -> TrackSort.Album
+                                        TrackSort.Album -> TrackSort.Artist
+                                    }
+                                }) {
+                                    Text("Sort: ${trackSort.label}")
+                                }
+                                if (tracks.isNotEmpty()) {
+                                    Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
+                                        Text("Shuffle")
+                                    }
+                                }
+                            }
+                        }
                         Spacer(Modifier.height(10.dp))
                         TrackList(
-                            tracks = tracks,
+                            tracks = sortedTracks,
                             activeTrackId = nowPlaying?.id,
-                            onSelect = { idx -> playFromList(tracks, idx) },
+                            onSelect = { idx -> playFromList(sortedTracks, idx) },
                         )
                     }
                 }
@@ -511,6 +606,8 @@ private fun MiniPlayerBar(
     isPlaying: Boolean,
     positionMs: Long,
     durationMs: Long,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
 ) {
@@ -540,9 +637,12 @@ private fun MiniPlayerBar(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = onTogglePlay) {
-                    Text(if (isPlaying) "Pause" else "Play")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onPrev) { Text("⏮") }
+                    Button(onClick = onTogglePlay) {
+                        Text(if (isPlaying) "Pause" else "Play")
+                    }
+                    TextButton(onClick = onNext) { Text("⏭") }
                 }
             }
             if (durationMs > 0L) {
