@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,48 +14,91 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.enfilade.mobile.api.AlbumDto
 import org.enfilade.mobile.api.EnfiladeClient
 import org.enfilade.mobile.api.TrackDto
 import org.enfilade.mobile.playback.EnfiladeMediaService
+
+private val EnfiladeDarkColors = darkColorScheme(
+    primary = Color(0xFF6AA6FF),
+    onPrimary = Color(0xFF0B0E14),
+    background = Color(0xFF0F1115),
+    onBackground = Color(0xFFE8ECF1),
+    surface = Color(0xFF171A21),
+    onSurface = Color(0xFFE8ECF1),
+    surfaceVariant = Color(0xFF202530),
+    onSurfaceVariant = Color(0xFF9AA4B6),
+)
+
+private enum class Tab(val label: String) {
+    Albums("Albums"),
+    Tracks("Tracks"),
+    Search("Search"),
+}
+
+private fun formatTime(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return "%d:%02d".format(min, sec)
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            MaterialTheme(colorScheme = EnfiladeDarkColors) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     EnfiladeApp()
                 }
             }
@@ -75,9 +119,18 @@ private fun EnfiladeApp() {
     var authed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    var tab by remember { mutableStateOf(Tab.Albums) }
+    var albums by remember { mutableStateOf<List<AlbumDto>>(emptyList()) }
+    var selectedAlbum by remember { mutableStateOf<AlbumDto?>(null) }
+    var albumTracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
     var tracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
     var search by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
+
     var nowPlaying by remember { mutableStateOf<TrackDto?>(null) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
 
     DisposableEffect(context) {
@@ -87,17 +140,76 @@ private fun EnfiladeApp() {
         onDispose { MediaController.releaseFuture(future) }
     }
 
+    // Track MediaController state & live progress.
+    DisposableEffect(controller) {
+        val c = controller ?: return@DisposableEffect onDispose {}
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val id = mediaItem?.mediaId ?: return
+                val match = (albumTracks + tracks + searchResults).firstOrNull { it.id == id }
+                if (match != null) nowPlaying = match
+            }
+        }
+        c.addListener(listener)
+        onDispose { c.removeListener(listener) }
+    }
+
+    LaunchedEffect(controller, isPlaying) {
+        val c = controller ?: return@LaunchedEffect
+        while (true) {
+            positionMs = c.currentPosition.coerceAtLeast(0L)
+            val d = c.duration
+            if (d > 0L) durationMs = d
+            delay(if (isPlaying) 400L else 1000L)
+        }
+    }
+
+    fun playFromList(list: List<TrackDto>, startIndex: Int) {
+        val c = controller ?: return
+        val target = list.getOrNull(startIndex) ?: return
+        nowPlaying = target
+        positionMs = 0L
+        durationMs = target.durationMs
+        scope.launch {
+            val url = withContext(Dispatchers.IO) { client.issueStreamUrl(target.id) } ?: return@launch
+            val item = MediaItem.Builder()
+                .setMediaId(target.id)
+                .setUri(url)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(target.title)
+                        .setArtist(target.artist)
+                        .setAlbumTitle(target.albumTitle)
+                        .build(),
+                )
+                .build()
+            c.setMediaItem(item)
+            c.prepare()
+            c.play()
+        }
+    }
+
     if (!authed) {
         Column(
             modifier = Modifier.fillMaxSize().padding(24.dp),
             verticalArrangement = Arrangement.Center,
         ) {
-            Text("enfilade", style = MaterialTheme.typography.headlineMedium)
-            Spacer(Modifier.height(16.dp))
+            Text("enfilade", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+            Text(
+                "Self-hosted music library",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(24.dp))
             OutlinedTextField(
                 value = serverUrl,
                 onValueChange = { serverUrl = it },
                 label = { Text("Server URL") },
+                singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
@@ -137,7 +249,7 @@ private fun EnfiladeApp() {
             }
             Spacer(Modifier.height(16.dp))
             Button(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
                 onClick = {
                     error = null
                     client.baseUrl = serverUrl.trim()
@@ -145,7 +257,11 @@ private fun EnfiladeApp() {
                         val ok = withContext(Dispatchers.IO) { client.login(username.trim(), password) }
                         if (ok) {
                             password = ""
-                            tracks = withContext(Dispatchers.IO) { client.listTracks() }
+                            val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
+                                client.listAlbums(200) to client.listTracks(200)
+                            }
+                            albums = loadedAlbums
+                            tracks = loadedTracks
                             authed = true
                         } else {
                             error = "Login failed. Check URL and credentials."
@@ -159,78 +275,289 @@ private fun EnfiladeApp() {
         return
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                label = { Text("Search") },
-                modifier = Modifier.weight(1f),
-            )
-            Button(onClick = {
-                scope.launch {
-                    tracks = withContext(Dispatchers.IO) {
-                        if (search.isBlank()) client.listTracks() else client.searchTracks(search.trim())
+    Scaffold(
+        bottomBar = {
+            Column {
+                nowPlaying?.let { np ->
+                    MiniPlayerBar(
+                        track = np,
+                        isPlaying = isPlaying,
+                        positionMs = positionMs,
+                        durationMs = durationMs.coerceAtLeast(np.durationMs),
+                        onTogglePlay = {
+                            val c = controller ?: return@MiniPlayerBar
+                            if (c.isPlaying) c.pause() else c.play()
+                        },
+                        onSeek = { targetMs ->
+                            controller?.seekTo(targetMs)
+                            positionMs = targetMs
+                        },
+                    )
+                }
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    Tab.entries.forEach { t ->
+                        NavigationBarItem(
+                            selected = tab == t,
+                            onClick = {
+                                tab = t
+                                if (t != Tab.Albums) selectedAlbum = null
+                            },
+                            icon = {
+                                val glyph = when (t) {
+                                    Tab.Albums -> "◉"
+                                    Tab.Tracks -> "♪"
+                                    Tab.Search -> "⌕"
+                                }
+                                Text(glyph)
+                            },
+                            label = { Text(t.label) },
+                        )
                     }
                 }
-            }) {
-                Text("Go")
             }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        LazyColumn(modifier = Modifier.weight(1f)) {
-            itemsIndexed(tracks) { _, track ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            scope.launch {
-                                val url = withContext(Dispatchers.IO) { client.issueStreamUrl(track.id) } ?: return@launch
-                                val item = MediaItem.Builder()
-                                    .setMediaId(track.id)
-                                    .setUri(url)
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(track.title)
-                                            .setArtist(track.artist)
-                                            .setAlbumTitle(track.albumTitle)
-                                            .build(),
-                                    )
-                                    .build()
-                                controller?.run {
-                                    setMediaItem(item)
-                                    prepare()
-                                    play()
+        },
+    ) { padding ->
+        Box(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
+            when (tab) {
+                Tab.Albums -> {
+                    val album = selectedAlbum
+                    if (album == null) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Albums (${albums.size})",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(albums, key = { it.id }) { al ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                selectedAlbum = al
+                                                scope.launch {
+                                                    albumTracks = withContext(Dispatchers.IO) {
+                                                        client.getAlbumTracks(al.id)
+                                                    }
+                                                }
+                                            },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    al.title,
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    al.artistName,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                "${al.trackCount}",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
                                 }
-                                nowPlaying = track
                             }
                         }
-                        .padding(vertical = 10.dp),
-                ) {
-                    Text(track.title, style = MaterialTheme.typography.bodyLarge)
+                    } else {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { selectedAlbum = null }) {
+                                Text("← Albums")
+                            }
+                            Text(album.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${album.artistName} · ${albumTracks.size} tracks",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            if (albumTracks.isNotEmpty()) {
+                                Button(onClick = { playFromList(albumTracks, 0) }) {
+                                    Text("Play Album")
+                                }
+                                Spacer(Modifier.height(10.dp))
+                            }
+                            TrackList(
+                                tracks = albumTracks,
+                                activeTrackId = nowPlaying?.id,
+                                onSelect = { idx -> playFromList(albumTracks, idx) },
+                            )
+                        }
+                    }
+                }
+
+                Tab.Tracks -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "Tracks (${tracks.size})",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        TrackList(
+                            tracks = tracks,
+                            activeTrackId = nowPlaying?.id,
+                            onSelect = { idx -> playFromList(tracks, idx) },
+                        )
+                    }
+                }
+
+                Tab.Search -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Spacer(Modifier.height(12.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = search,
+                                onValueChange = { search = it },
+                                label = { Text("Track, album, artist...") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                modifier = Modifier.height(56.dp),
+                                onClick = {
+                                    val q = search.trim()
+                                    if (q.isEmpty()) return@Button
+                                    scope.launch {
+                                        searchResults = withContext(Dispatchers.IO) { client.searchTracks(q) }
+                                    }
+                                },
+                            ) {
+                                Text("Go")
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        TrackList(
+                            tracks = searchResults,
+                            activeTrackId = nowPlaying?.id,
+                            onSelect = { idx -> playFromList(searchResults, idx) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackList(
+    tracks: List<TrackDto>,
+    activeTrackId: String?,
+    onSelect: (Int) -> Unit,
+) {
+    LazyColumn {
+        itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
+            val isActive = track.id == activeTrackId
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onSelect(index) }
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        track.title,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     Text(
                         "${track.artist}${if (track.codec.isNotEmpty()) " · ${track.codec.uppercase()}" else ""}",
                         style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                HorizontalDivider()
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    formatTime(track.durationMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
         }
+    }
+}
 
-        nowPlaying?.let { np ->
-            Spacer(Modifier.height(8.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+@Composable
+private fun MiniPlayerBar(
+    track: TrackDto,
+    isPlaying: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    onTogglePlay: () -> Unit,
+    onSeek: (Long) -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        tonalElevation = 4.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(np.title, style = MaterialTheme.typography.titleSmall)
-                    Text(np.artist, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        track.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "${track.artist}${if (track.codec.isNotEmpty()) " · ${track.codec.uppercase()}" else ""}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                Button(onClick = {
-                    val c = controller ?: return@Button
-                    if (c.isPlaying) c.pause() else c.play()
-                }) {
-                    Text("Play/Pause")
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = onTogglePlay) {
+                    Text(if (isPlaying) "Pause" else "Play")
+                }
+            }
+            if (durationMs > 0L) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(formatTime(positionMs), style = MaterialTheme.typography.labelSmall)
+                    Slider(
+                        value = positionMs.coerceIn(0L, durationMs).toFloat(),
+                        onValueChange = { onSeek(it.toLong()) },
+                        valueRange = 0f..durationMs.toFloat(),
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                    )
+                    Text(formatTime(durationMs), style = MaterialTheme.typography.labelSmall)
                 }
             }
         }

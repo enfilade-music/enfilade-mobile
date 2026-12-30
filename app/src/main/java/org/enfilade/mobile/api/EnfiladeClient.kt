@@ -77,6 +77,11 @@ class EnfiladeClient(
         return parseTracks(JSONObject(resp).optJSONArray("items") ?: JSONArray())
     }
 
+    fun getAlbumTracks(albumId: String): List<TrackDto> {
+        val resp = request("GET", "/api/v1/albums/$albumId") ?: return emptyList()
+        return parseTracks(JSONObject(resp).optJSONArray("tracks") ?: JSONArray())
+    }
+
     fun searchTracks(query: String): List<TrackDto> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val resp = request("GET", "/api/v1/search?q=$encoded&limit=50") ?: return emptyList()
