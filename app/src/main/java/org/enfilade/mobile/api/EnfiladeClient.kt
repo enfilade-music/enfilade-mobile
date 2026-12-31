@@ -16,6 +16,8 @@ data class TrackDto(
     val durationMs: Long,
     val codec: String,
     val artworkId: String = "",
+    val trackNumber: Int = 0,
+    val discNumber: Int = 1,
 )
 
 data class AlbumDto(
@@ -24,6 +26,12 @@ data class AlbumDto(
     val artistName: String,
     val trackCount: Int,
     val artworkId: String = "",
+)
+
+data class PlaylistDto(
+    val id: String,
+    val name: String,
+    val itemCount: Int,
 )
 
 /**
@@ -175,6 +183,65 @@ class EnfiladeClient(
         return requestBytes("/api/v1/artwork/${URLEncoder.encode(artworkId, "UTF-8")}")
     }
 
+    fun listPlaylists(): List<PlaylistDto> {
+        val resp = request("GET", "/api/v1/playlists") ?: return emptyList()
+        val items = JSONObject(resp).optJSONArray("items") ?: return emptyList()
+        return buildList(items.length()) {
+            for (i in 0 until items.length()) {
+                val o = items.getJSONObject(i)
+                add(
+                    PlaylistDto(
+                        id = o.getString("id"),
+                        name = o.getString("name"),
+                        itemCount = o.optInt("item_count", 0),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun createPlaylist(name: String): PlaylistDto? {
+        val body = JSONObject().put("name", name).put("visibility", "private").toString()
+        val resp = request("POST", "/api/v1/playlists", body) ?: return null
+        val o = JSONObject(resp)
+        return PlaylistDto(
+            id = o.getString("id"),
+            name = o.getString("name"),
+            itemCount = o.optInt("item_count", 0),
+        )
+    }
+
+    fun getPlaylistTrackIds(id: String): List<String> {
+        val resp = request("GET", "/api/v1/playlists/${URLEncoder.encode(id, "UTF-8")}") ?: return emptyList()
+        val items = JSONObject(resp).optJSONArray("items") ?: return emptyList()
+        return buildList(items.length()) {
+            for (i in 0 until items.length()) {
+                add(items.getJSONObject(i).getString("track_id"))
+            }
+        }
+    }
+
+    fun replacePlaylistItems(id: String, trackIds: List<String>) {
+        val arr = JSONArray()
+        trackIds.forEach { arr.put(it) }
+        val body = JSONObject().put("track_ids", arr).toString()
+        request("PUT", "/api/v1/playlists/${URLEncoder.encode(id, "UTF-8")}/items", body)
+    }
+
+    fun deletePlaylist(id: String) {
+        request("DELETE", "/api/v1/playlists/${URLEncoder.encode(id, "UTF-8")}")
+    }
+
+    fun recordPlaybackEvent(trackId: String, playedMs: Long, positionMs: Long, completed: Boolean) {
+        val body = JSONObject()
+            .put("track_id", trackId)
+            .put("played_ms", playedMs)
+            .put("position_ms", positionMs)
+            .put("completed", completed)
+            .toString()
+        request("POST", "/api/v1/playback/events", body)
+    }
+
     private fun parseTracks(items: JSONArray): List<TrackDto> = buildList(items.length()) {
         for (i in 0 until items.length()) {
             val o = items.getJSONObject(i)
@@ -199,6 +266,8 @@ class EnfiladeClient(
                     durationMs = o.optLong("duration_ms", 0L),
                     codec = codec,
                     artworkId = o.optString("artwork_id", ""),
+                    trackNumber = o.optInt("track_number", 0),
+                    discNumber = o.optInt("disc_number", 1),
                 ),
             )
         }

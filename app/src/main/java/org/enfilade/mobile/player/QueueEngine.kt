@@ -7,12 +7,20 @@ data class QueueItem(
     val durationMs: Long,
 )
 
+enum class RepeatMode(val label: String) {
+    Off("Off"),
+    All("All"),
+    One("One"),
+}
+
 /**
  * Pure Kotlin queue state machine (no Android dependencies, unit-testable on JVM).
  */
 class QueueEngine {
     private val items = mutableListOf<QueueItem>()
     var currentIndex: Int = -1
+        private set
+    var repeatMode: RepeatMode = RepeatMode.Off
         private set
 
     fun snapshot(): List<QueueItem> = items.toList()
@@ -25,8 +33,27 @@ class QueueEngine {
         currentIndex = if (items.isEmpty()) -1 else startIndex.coerceIn(0, items.lastIndex)
     }
 
-    fun next(): Boolean {
-        if (currentIndex + 1 >= items.size) return false
+    fun cycleRepeatMode(): RepeatMode {
+        repeatMode = when (repeatMode) {
+            RepeatMode.Off -> RepeatMode.All
+            RepeatMode.All -> RepeatMode.One
+            RepeatMode.One -> RepeatMode.Off
+        }
+        return repeatMode
+    }
+
+    fun next(fromTrackEnd: Boolean = false): Boolean {
+        if (items.isEmpty() || currentIndex < 0) return false
+        if (fromTrackEnd && repeatMode == RepeatMode.One) {
+            return true
+        }
+        if (currentIndex + 1 >= items.size) {
+            if (repeatMode == RepeatMode.All) {
+                currentIndex = 0
+                return true
+            }
+            return false
+        }
         currentIndex += 1
         return true
     }

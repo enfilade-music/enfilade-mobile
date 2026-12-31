@@ -5,10 +5,12 @@ import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.util.LruCache
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,14 +19,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -41,6 +47,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -51,6 +58,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -76,11 +87,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.enfilade.mobile.api.AlbumDto
 import org.enfilade.mobile.api.EnfiladeClient
+import org.enfilade.mobile.api.PlaylistDto
 import org.enfilade.mobile.api.TrackDto
 import org.enfilade.mobile.playback.EnfiladeLibraryCache
 import org.enfilade.mobile.playback.EnfiladeMediaService
 import org.enfilade.mobile.player.QueueEngine
 import org.enfilade.mobile.player.QueueItem
+import org.enfilade.mobile.player.RepeatMode
 
 private val EnfiladeDarkColors = darkColorScheme(
     primary = Color(0xFF6AA6FF),
@@ -93,11 +106,32 @@ private val EnfiladeDarkColors = darkColorScheme(
     onSurfaceVariant = Color(0xFF9AA4B6),
 )
 
+private sealed class PlaySource {
+    data object AllTracks : PlaySource()
+    data class Album(val album: AlbumDto, val artistName: String? = null) : PlaySource()
+    data class Artist(val artistName: String) : PlaySource()
+    data class Playlist(val playlist: PlaylistDto) : PlaySource()
+}
+
 private enum class Tab(val label: String) {
+    Artists("Artists"),
     Albums("Albums"),
     Tracks("Tracks"),
+    Playlists("Playlists"),
     Search("Search"),
 }
+
+private fun scrobbleThresholdMs(durationMs: Long): Long {
+    if (durationMs <= 0L) return 240_000L
+    return minOf(durationMs / 2L, 240_000L)
+}
+
+private data class ArtistSummary(
+    val name: String,
+    val albumCount: Int,
+    val trackCount: Int,
+    val artworkId: String,
+)
 
 private enum class TrackSort(val label: String) {
     Artist("Artist"),
@@ -111,6 +145,26 @@ private enum class AlbumSort(val label: String) {
 }
 
 private val artworkCache = LruCache<String, ImageBitmap>(120)
+
+private fun artistSortKey(name: String): String {
+    return name.trim().replace(Regex("^(the|a)\\s+", RegexOption.IGNORE_CASE), "").lowercase()
+}
+
+private fun artistSortBucket(key: String): Int {
+    val ch = key.firstOrNull() ?: return 2
+    return when {
+        ch in '0'..'9' -> 0
+        ch in 'a'..'z' -> 1
+        else -> 2
+    }
+}
+
+private val artistNameComparator = Comparator<String> { a, b ->
+    val ka = artistSortKey(a)
+    val kb = artistSortKey(b)
+    val bucketCmp = artistSortBucket(ka).compareTo(artistSortBucket(kb))
+    if (bucketCmp != 0) bucketCmp else ka.compareTo(kb)
+}
 
 private fun formatTime(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
@@ -157,13 +211,26 @@ private fun EnfiladeApp() {
     var restoringSession by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    var tab by remember { mutableStateOf(Tab.Albums) }
+    var tab by remember { mutableStateOf(Tab.Artists) }
     var albums by remember { mutableStateOf<List<AlbumDto>>(emptyList()) }
     var albumSort by remember { mutableStateOf(AlbumSort.Artist) }
+    var selectedArtist by remember { mutableStateOf<String?>(null) }
     var selectedAlbum by remember { mutableStateOf<AlbumDto?>(null) }
     var albumTracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
     var tracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
     var trackSort by remember { mutableStateOf(TrackSort.Artist) }
+    var playlists by remember { mutableStateOf<List<PlaylistDto>>(emptyList()) }
+    var favoritePlaylistId by remember { mutableStateOf<String?>(null) }
+    var favoriteTrackIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var newPlaylistName by remember { mutableStateOf("") }
+    var selectedPlaylist by remember { mutableStateOf<PlaylistDto?>(null) }
+    var selectedPlaylistTrackIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingPlaylistTrack by remember { mutableStateOf<TrackDto?>(null) }
+    var pendingDeletePlaylist by remember { mutableStateOf<PlaylistDto?>(null) }
+    var showNowPlaying by remember { mutableStateOf(false) }
+    var playSource by remember { mutableStateOf<PlaySource?>(null) }
+    var repeatMode by remember { mutableStateOf(RepeatMode.Off) }
+    var scrobbledTrackId by remember { mutableStateOf<String?>(null) }
     var search by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
     var activeQueueTracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
@@ -176,18 +243,50 @@ private fun EnfiladeApp() {
     var durationMs by remember { mutableLongStateOf(0L) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
 
+    val artistsSummary = remember(tracks) {
+        tracks
+            .groupBy { it.artist.ifBlank { "Unknown Artist" } }
+            .map { (name, list) ->
+                ArtistSummary(
+                    name = name,
+                    albumCount = list.map { it.albumTitle }.filter { it.isNotBlank() }.toSet().size,
+                    trackCount = list.size,
+                    artworkId = list.firstOrNull { it.artworkId.isNotEmpty() }?.artworkId.orEmpty(),
+                )
+            }
+            .sortedWith(compareBy(artistNameComparator) { it.name })
+    }
+
     val sortedAlbums = remember(albums, albumSort) {
         when (albumSort) {
-            AlbumSort.Artist -> albums.sortedWith(compareBy({ it.artistName.lowercase() }, { it.title.lowercase() }))
+            AlbumSort.Artist -> albums.sortedWith(compareBy({ artistSortBucket(artistSortKey(it.artistName)) }, { artistSortKey(it.artistName) }, { it.title.lowercase() }))
             AlbumSort.Title -> albums.sortedBy { it.title.lowercase() }
         }
     }
 
     val sortedTracks = remember(tracks, trackSort) {
         when (trackSort) {
-            TrackSort.Artist -> tracks.sortedWith(compareBy({ it.artist.lowercase() }, { it.albumTitle.lowercase() }, { it.title.lowercase() }))
+            TrackSort.Artist -> tracks.sortedWith(
+                compareBy(
+                    { artistSortBucket(artistSortKey(it.artist)) },
+                    { artistSortKey(it.artist) },
+                    { it.albumTitle.lowercase() },
+                    { it.discNumber },
+                    { it.trackNumber },
+                    { it.title.lowercase() },
+                ),
+            )
             TrackSort.Title -> tracks.sortedBy { it.title.lowercase() }
-            TrackSort.Album -> tracks.sortedWith(compareBy({ it.albumTitle.lowercase() }, { it.artist.lowercase() }, { it.title.lowercase() }))
+            TrackSort.Album -> tracks.sortedWith(
+                compareBy(
+                    { it.albumTitle.lowercase() },
+                    { artistSortBucket(artistSortKey(it.artist)) },
+                    { artistSortKey(it.artist) },
+                    { it.discNumber },
+                    { it.trackNumber },
+                    { it.title.lowercase() },
+                ),
+            )
         }
     }
 
@@ -233,6 +332,58 @@ private fun EnfiladeApp() {
         }
     }
 
+    suspend fun loadPlaylistsAndFavorites() {
+        val loaded = withContext(Dispatchers.IO) {
+            val existing = client.listPlaylists()
+            val fav = existing.firstOrNull { it.name.equals("Favorites", ignoreCase = true) }
+                ?: client.createPlaylist("Favorites")
+            val finalList = if (existing.any { it.name.equals("Favorites", ignoreCase = true) }) {
+                existing
+            } else {
+                client.listPlaylists()
+            }
+            val sorted = finalList.sortedWith(
+                compareBy<PlaylistDto> { if (it.name.equals("Favorites", ignoreCase = true)) 0 else 1 }
+                    .thenBy { it.name.lowercase() },
+            )
+            val favIds = fav?.let { client.getPlaylistTrackIds(it.id).toSet() } ?: emptySet()
+            Triple(sorted, fav?.id, favIds)
+        }
+        playlists = loaded.first
+        favoritePlaylistId = loaded.second
+        favoriteTrackIds = loaded.third
+    }
+
+    fun toggleFavorite(track: TrackDto) {
+        val wasFav = favoriteTrackIds.contains(track.id)
+        favoriteTrackIds = if (wasFav) favoriteTrackIds - track.id else favoriteTrackIds + track.id
+        scope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                val favId = favoritePlaylistId ?: run {
+                    val existing = client.listPlaylists().firstOrNull { it.name.equals("Favorites", ignoreCase = true) }
+                        ?: client.createPlaylist("Favorites")
+                    existing?.id
+                } ?: return@withContext null
+                val currentIds = client.getPlaylistTrackIds(favId)
+                val nextIds = if (wasFav) currentIds.filterNot { it == track.id } else (currentIds + track.id).distinct()
+                client.replacePlaylistItems(favId, nextIds)
+                val list = client.listPlaylists().sortedWith(
+                    compareBy<PlaylistDto> { if (it.name.equals("Favorites", ignoreCase = true)) 0 else 1 }
+                        .thenBy { it.name.lowercase() },
+                )
+                Triple(list, favId, nextIds.toSet())
+            }
+            if (updated != null) {
+                playlists = updated.first
+                favoritePlaylistId = updated.second
+                favoriteTrackIds = updated.third
+                if (selectedPlaylist?.id == updated.second) {
+                    selectedPlaylistTrackIds = updated.third.toList()
+                }
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         val savedAccess = prefs.getString("access_token", "").orEmpty()
         val savedRefresh = prefs.getString("refresh_token", "").orEmpty()
@@ -249,6 +400,7 @@ private fun EnfiladeApp() {
             if (loadedAlbums.isNotEmpty() || loadedTracks.isNotEmpty()) {
                 albums = loadedAlbums
                 tracks = loadedTracks
+                loadPlaylistsAndFavorites()
                 EnfiladeLibraryCache.client = client
                 EnfiladeLibraryCache.albums = loadedAlbums
                 EnfiladeLibraryCache.tracks = loadedTracks
@@ -258,14 +410,64 @@ private fun EnfiladeApp() {
         }
     }
 
-    fun playFromList(list: List<TrackDto>, startIndex: Int) {
+    fun playFromList(list: List<TrackDto>, startIndex: Int, source: PlaySource? = null) {
+        if (source != null) playSource = source
         activeQueueTracks = list
         queueEngine.load(list.map { QueueItem(it.id, it.title, it.artist, it.durationMs) }, startIndex)
         startTrackAtIndex(list, startIndex)
     }
 
-    fun playNextInQueue() {
-        if (queueEngine.next()) {
+    fun openArtistPage(name: String) {
+        showNowPlaying = false
+        selectedAlbum = null
+        selectedPlaylist = null
+        selectedArtist = name
+        tab = Tab.Artists
+    }
+
+    fun openPlaySource() {
+        val src = playSource ?: return
+        showNowPlaying = false
+        when (src) {
+            is PlaySource.Album -> {
+                selectedPlaylist = null
+                selectedArtist = src.artistName
+                selectedAlbum = src.album
+                tab = if (src.artistName != null) Tab.Artists else Tab.Albums
+                scope.launch {
+                    albumTracks = withContext(Dispatchers.IO) { client.getAlbumTracks(src.album.id) }
+                }
+            }
+            is PlaySource.Artist -> openArtistPage(src.artistName)
+            is PlaySource.Playlist -> {
+                selectedAlbum = null
+                selectedArtist = null
+                selectedPlaylist = src.playlist
+                tab = Tab.Playlists
+                scope.launch {
+                    selectedPlaylistTrackIds = withContext(Dispatchers.IO) { client.getPlaylistTrackIds(src.playlist.id) }
+                }
+            }
+            PlaySource.AllTracks -> {
+                selectedAlbum = null
+                selectedArtist = null
+                selectedPlaylist = null
+                tab = Tab.Tracks
+            }
+        }
+    }
+
+    fun playNextInQueue(fromTrackEnd: Boolean = false) {
+        if (fromTrackEnd) {
+            val finished = nowPlaying
+            if (finished != null) {
+                scrobbledTrackId = null
+                scope.launch(Dispatchers.IO) {
+                    runCatching { client.recordPlaybackEvent(finished.id, finished.durationMs, finished.durationMs, true) }
+                }
+            }
+        }
+        if (queueEngine.next(fromTrackEnd = fromTrackEnd)) {
             startTrackAtIndex(activeQueueTracks, queueEngine.currentIndex)
         }
     }
@@ -296,7 +498,7 @@ private fun EnfiladeApp() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
-                    playNextInQueue()
+                    playNextInQueue(fromTrackEnd = true)
                 }
             }
         }
@@ -304,7 +506,7 @@ private fun EnfiladeApp() {
         onDispose { c.removeListener(listener) }
     }
 
-    LaunchedEffect(controller, isPlaying, isSeeking, transcodeOffsetMs) {
+    LaunchedEffect(controller, isPlaying, isSeeking, transcodeOffsetMs, nowPlaying?.id) {
         val c = controller ?: return@LaunchedEffect
         while (true) {
             if (!isSeeking) {
@@ -312,6 +514,17 @@ private fun EnfiladeApp() {
             }
             val d = c.duration
             if (d > 0L && transcodeOffsetMs == 0L) durationMs = d
+            val np = nowPlaying
+            if (np != null && scrobbledTrackId != np.id) {
+                val effectiveDur = if (durationMs > 0L) durationMs else np.durationMs
+                if (positionMs >= scrobbleThresholdMs(effectiveDur)) {
+                    scrobbledTrackId = np.id
+                    val played = positionMs
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { client.recordPlaybackEvent(np.id, played, played, false) }
+                    }
+                }
+            }
             delay(if (isPlaying) 400L else 1000L)
         }
     }
@@ -390,6 +603,7 @@ private fun EnfiladeApp() {
                             }
                             albums = loadedAlbums
                             tracks = loadedTracks
+                            loadPlaylistsAndFavorites()
                             EnfiladeLibraryCache.client = client
                             EnfiladeLibraryCache.albums = loadedAlbums
                             EnfiladeLibraryCache.tracks = loadedTracks
@@ -406,6 +620,26 @@ private fun EnfiladeApp() {
         return
     }
 
+    BackHandler(
+        enabled = pendingPlaylistTrack != null ||
+            pendingDeletePlaylist != null ||
+            showNowPlaying ||
+            selectedAlbum != null ||
+            selectedArtist != null ||
+            selectedPlaylist != null ||
+            tab != Tab.Artists,
+    ) {
+        when {
+            pendingPlaylistTrack != null -> pendingPlaylistTrack = null
+            pendingDeletePlaylist != null -> pendingDeletePlaylist = null
+            showNowPlaying -> showNowPlaying = false
+            selectedAlbum != null -> selectedAlbum = null
+            selectedArtist != null -> selectedArtist = null
+            selectedPlaylist != null -> selectedPlaylist = null
+            tab != Tab.Artists -> tab = Tab.Artists
+        }
+    }
+
     Scaffold(
         bottomBar = {
             Column {
@@ -416,19 +650,11 @@ private fun EnfiladeApp() {
                         isPlaying = isPlaying,
                         positionMs = positionMs,
                         durationMs = durationMs.coerceAtLeast(np.durationMs),
-                        onPrev = { playPrevInQueue() },
+                        onOpen = { showNowPlaying = true },
                         onNext = { playNextInQueue() },
                         onTogglePlay = {
                             val c = controller ?: return@MiniPlayerBar
                             if (c.isPlaying) c.pause() else c.play()
-                        },
-                        onSeekPreview = { targetMs ->
-                            isSeeking = true
-                            positionMs = targetMs
-                        },
-                        onSeekCommit = {
-                            isSeeking = false
-                            seekToPosition(positionMs)
                         },
                     )
                 }
@@ -438,12 +664,21 @@ private fun EnfiladeApp() {
                             selected = tab == t,
                             onClick = {
                                 tab = t
-                                if (t != Tab.Albums) selectedAlbum = null
+                                if (t != Tab.Albums && t != Tab.Artists) {
+                                    selectedAlbum = null
+                                    selectedArtist = null
+                                } else if (t == Tab.Albums) {
+                                    selectedArtist = null
+                                } else if (t == Tab.Artists) {
+                                    selectedAlbum = null
+                                }
                             },
                             icon = {
                                 val glyph = when (t) {
+                                    Tab.Artists -> "☺"
                                     Tab.Albums -> "◉"
                                     Tab.Tracks -> "♪"
+                                    Tab.Playlists -> "≡"
                                     Tab.Search -> "⌕"
                                 }
                                 Text(glyph)
@@ -457,6 +692,238 @@ private fun EnfiladeApp() {
     ) { padding ->
         Box(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
             when (tab) {
+                Tab.Artists -> {
+                    val artistName = selectedArtist
+                    val album = selectedAlbum
+                    if (album != null) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { selectedAlbum = null }) {
+                                Text("← ${artistName ?: "Artists"}")
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ArtworkImage(artworkId = album.artworkId, client = client, size = 72.dp)
+                                Spacer(Modifier.width(14.dp))
+                                Column {
+                                    Text(album.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "${album.artistName} · ${albumTracks.size} tracks",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            if (albumTracks.isNotEmpty()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { playFromList(albumTracks, 0, PlaySource.Album(album, artistName)) }) { Text("Play Album") }
+                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album, artistName)) }) { Text("Shuffle Album") }
+                                }
+                                Spacer(Modifier.height(10.dp))
+                            }
+                            TrackList(
+                                tracks = albumTracks,
+                                activeTrackId = nowPlaying?.id,
+                                favoriteTrackIds = favoriteTrackIds,
+                                onToggleFavorite = { toggleFavorite(it) },
+                                onSelect = { idx -> playFromList(albumTracks, idx, PlaySource.Album(album, artistName)) },
+                                onAddToPlaylist = { pendingPlaylistTrack = it },
+                            )
+                        }
+                    } else if (artistName == null) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "Artists (${artistsSummary.size})",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                if (tracks.isNotEmpty()) {
+                                    Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
+                                        Text("Shuffle")
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(artistsSummary, key = { it.name }) { ar ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { selectedArtist = ar.name },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            ArtworkImage(artworkId = ar.artworkId, client = client, size = 48.dp)
+                                            Spacer(Modifier.width(12.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    ar.name,
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    "${ar.albumCount} albums · ${ar.trackCount} tracks",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val artistTracks = remember(tracks, artistName) {
+                            tracks
+                                .filter { it.artist.ifBlank { "Unknown Artist" } == artistName }
+                                .sortedWith(compareBy({ it.albumTitle.lowercase() }, { it.discNumber }, { it.trackNumber }, { it.title.lowercase() }))
+                        }
+                        val artistAlbumTitles = remember(artistTracks) {
+                            artistTracks.map { it.albumTitle }.filter { it.isNotBlank() }.toSet()
+                        }
+                        val artistAlbums = remember(albums, artistName, artistAlbumTitles) {
+                            albums
+                                .filter { it.artistName == artistName || artistAlbumTitles.contains(it.title) }
+                                .sortedBy { it.title.lowercase() }
+                        }
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { selectedArtist = null }) {
+                                Text("← Artists")
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(artistName, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "${artistAlbums.size} albums · ${artistTracks.size} tracks",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (artistTracks.isNotEmpty()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Button(onClick = { playFromList(artistTracks, 0, PlaySource.Artist(artistName)) }) {
+                                            Text("Play")
+                                        }
+                                        TextButton(onClick = { playFromList(artistTracks.shuffled(), 0, PlaySource.Artist(artistName)) }) {
+                                            Text("Shuffle")
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (artistAlbums.size > 1) {
+                                    item {
+                                        Text(
+                                            "Albums",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    items(artistAlbums, key = { "al-${it.id}" }) { al ->
+                                        Card(
+                                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    selectedAlbum = al
+                                                    scope.launch {
+                                                        albumTracks = withContext(Dispatchers.IO) {
+                                                            client.getAlbumTracks(al.id)
+                                                        }
+                                                    }
+                                                },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                ArtworkImage(artworkId = al.artworkId, client = client, size = 44.dp)
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(al.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("${al.trackCount} tracks", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    item {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            "All Tracks",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                items(artistTracks.size, key = { "tr-${artistTracks[it].id}" }) { idx ->
+                                    val tr = artistTracks[idx]
+                                    val active = tr.id == nowPlaying?.id
+                                    Card(
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (active) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
+                                        ),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth().clickable { playFromList(artistTracks, idx, PlaySource.Artist(artistName)) },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    tr.title,
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    tr.albumTitle,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Text(
+                                                formatTime(tr.durationMs),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            TextButton(onClick = { toggleFavorite(tr) }) {
+                                                Text(if (favoriteTrackIds.contains(tr.id)) "♥" else "♡")
+                                            }
+                                            TextButton(onClick = { pendingPlaylistTrack = tr }) {
+                                                Text("+")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Tab.Albums -> {
                     val album = selectedAlbum
                     if (album == null) {
@@ -563,15 +1030,23 @@ private fun EnfiladeApp() {
                             }
                             Spacer(Modifier.height(10.dp))
                             if (albumTracks.isNotEmpty()) {
-                                Button(onClick = { playFromList(albumTracks, 0) }) {
-                                    Text("Play Album")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { playFromList(albumTracks, 0, PlaySource.Album(album)) }) {
+                                        Text("Play Album")
+                                    }
+                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album)) }) {
+                                        Text("Shuffle Album")
+                                    }
                                 }
                                 Spacer(Modifier.height(10.dp))
                             }
                             TrackList(
                                 tracks = albumTracks,
                                 activeTrackId = nowPlaying?.id,
-                                onSelect = { idx -> playFromList(albumTracks, idx) },
+                                favoriteTrackIds = favoriteTrackIds,
+                                onToggleFavorite = { toggleFavorite(it) },
+                                onSelect = { idx -> playFromList(albumTracks, idx, PlaySource.Album(album)) },
+                                onAddToPlaylist = { pendingPlaylistTrack = it },
                             )
                         }
                     }
@@ -611,8 +1086,114 @@ private fun EnfiladeApp() {
                         TrackList(
                             tracks = sortedTracks,
                             activeTrackId = nowPlaying?.id,
-                            onSelect = { idx -> playFromList(sortedTracks, idx) },
+                            favoriteTrackIds = favoriteTrackIds,
+                            onToggleFavorite = { toggleFavorite(it) },
+                            onSelect = { idx -> playFromList(sortedTracks, idx, PlaySource.AllTracks) },
+                            onAddToPlaylist = { pendingPlaylistTrack = it },
                         )
+                    }
+                }
+
+                Tab.Playlists -> {
+                    val pl = selectedPlaylist
+                    if (pl == null) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Playlists (${playlists.size})",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = newPlaylistName,
+                                    onValueChange = { newPlaylistName = it },
+                                    placeholder = { Text("New playlist name") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(onClick = {
+                                    val name = newPlaylistName.trim()
+                                    if (name.isEmpty()) return@Button
+                                    newPlaylistName = ""
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            client.createPlaylist(name)
+                                            playlists = client.listPlaylists()
+                                        }
+                                    }
+                                }) { Text("Create") }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(playlists, key = { it.id }) { item ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth().clickable {
+                                            selectedPlaylist = item
+                                            scope.launch {
+                                                selectedPlaylistTrackIds = withContext(Dispatchers.IO) {
+                                                    client.getPlaylistTrackIds(item.id)
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(item.name, style = MaterialTheme.typography.titleMedium)
+                                                Text(
+                                                    "${item.itemCount} tracks",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (!item.name.equals("Favorites", ignoreCase = true)) {
+                                                TextButton(onClick = {
+                                                    pendingDeletePlaylist = item
+                                                }) { Text("Delete") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val plTracks = remember(selectedPlaylistTrackIds, tracks) {
+                            val byId = tracks.associateBy { it.id }
+                            selectedPlaylistTrackIds.mapNotNull { byId[it] }
+                        }
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { selectedPlaylist = null }) { Text("← Playlists") }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(pl.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                                    Text("${plTracks.size} tracks", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (plTracks.isNotEmpty()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Button(onClick = { playFromList(plTracks, 0, PlaySource.Playlist(pl)) }) { Text("Play") }
+                                        TextButton(onClick = { playFromList(plTracks.shuffled(), 0, PlaySource.Playlist(pl)) }) { Text("Shuffle") }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            TrackList(
+                                tracks = plTracks,
+                                activeTrackId = nowPlaying?.id,
+                                onSelect = { idx -> playFromList(plTracks, idx, PlaySource.Playlist(pl)) },
+                            )
+                        }
                     }
                 }
 
@@ -644,12 +1225,129 @@ private fun EnfiladeApp() {
                         TrackList(
                             tracks = searchResults,
                             activeTrackId = nowPlaying?.id,
+                            favoriteTrackIds = favoriteTrackIds,
+                            onToggleFavorite = { toggleFavorite(it) },
                             onSelect = { idx -> playFromList(searchResults, idx) },
+                            onAddToPlaylist = { pendingPlaylistTrack = it },
                         )
                     }
                 }
             }
         }
+    }
+
+    val fullScreenTrack = nowPlaying
+    if (showNowPlaying && fullScreenTrack != null) {
+        NowPlayingScreen(
+            track = fullScreenTrack,
+            client = client,
+            isPlaying = isPlaying,
+            positionMs = positionMs,
+            durationMs = durationMs.coerceAtLeast(fullScreenTrack.durationMs),
+            repeatMode = repeatMode,
+            queuePosition = if (activeQueueTracks.isNotEmpty() && queueEngine.currentIndex >= 0) {
+                "${queueEngine.currentIndex + 1} / ${activeQueueTracks.size}"
+            } else {
+                ""
+            },
+            onClose = { showNowPlaying = false },
+            onCycleRepeat = { repeatMode = queueEngine.cycleRepeatMode() },
+            onPrev = { playPrevInQueue() },
+            onNext = { playNextInQueue() },
+            onTogglePlay = {
+                val c = controller ?: return@NowPlayingScreen
+                if (c.isPlaying) c.pause() else c.play()
+            },
+            onSeekPreview = { targetMs ->
+                isSeeking = true
+                positionMs = targetMs
+            },
+            onSeekCommit = {
+                isSeeking = false
+                seekToPosition(positionMs)
+            },
+            onAddToPlaylist = { pendingPlaylistTrack = fullScreenTrack },
+            isFavorite = favoriteTrackIds.contains(fullScreenTrack.id),
+            onToggleFavorite = { toggleFavorite(fullScreenTrack) },
+            onOpenSource = { openPlaySource() },
+            onOpenArtist = {
+                val firstArtist = fullScreenTrack.artist.split(",").firstOrNull()?.trim().orEmpty().ifEmpty { "Unknown Artist" }
+                openArtistPage(firstArtist)
+            },
+        )
+    }
+
+    val trackToAdd = pendingPlaylistTrack
+    if (trackToAdd != null) {
+        AlertDialog(
+            onDismissRequest = { pendingPlaylistTrack = null },
+            title = { Text("Add to playlist") },
+            text = {
+                if (playlists.isEmpty()) {
+                    Text("No playlists yet. Create one in the Playlists tab.")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            trackToAdd.title,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        playlists.forEach { pl ->
+                            TextButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    pendingPlaylistTrack = null
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            val ids = client.getPlaylistTrackIds(pl.id)
+                                            if (!ids.contains(trackToAdd.id)) {
+                                                client.replacePlaylistItems(pl.id, ids + trackToAdd.id)
+                                            }
+                                            playlists = client.listPlaylists()
+                                            if (selectedPlaylist?.id == pl.id) {
+                                                selectedPlaylistTrackIds = client.getPlaylistTrackIds(pl.id)
+                                            }
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("${pl.name} (${pl.itemCount})")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingPlaylistTrack = null }) { Text("Close") }
+            },
+        )
+    }
+
+    val playlistToDelete = pendingDeletePlaylist
+    if (playlistToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeletePlaylist = null },
+            title = { Text("Delete playlist?") },
+            text = { Text("Delete \"${playlistToDelete.name}\" (${playlistToDelete.itemCount} tracks)?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeletePlaylist = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                client.deletePlaylist(playlistToDelete.id)
+                                playlists = client.listPlaylists()
+                            }
+                        }
+                    },
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeletePlaylist = null }) { Text("Cancel") }
+            },
+        )
     }
 }
 
@@ -658,6 +1356,9 @@ private fun TrackList(
     tracks: List<TrackDto>,
     activeTrackId: String?,
     onSelect: (Int) -> Unit,
+    favoriteTrackIds: Set<String> = emptySet(),
+    onToggleFavorite: ((TrackDto) -> Unit)? = null,
+    onAddToPlaylist: ((TrackDto) -> Unit)? = null,
 ) {
     LazyColumn {
         itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
@@ -693,6 +1394,16 @@ private fun TrackList(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (onToggleFavorite != null) {
+                    TextButton(onClick = { onToggleFavorite(track) }) {
+                        Text(if (favoriteTrackIds.contains(track.id)) "♥" else "♡")
+                    }
+                }
+                if (onAddToPlaylist != null) {
+                    TextButton(onClick = { onAddToPlaylist(track) }) {
+                        Text("+")
+                    }
+                }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
         }
@@ -746,67 +1457,242 @@ private fun MiniPlayerBar(
     isPlaying: Boolean,
     positionMs: Long,
     durationMs: Long,
-    onPrev: () -> Unit,
+    onOpen: () -> Unit,
     onNext: () -> Unit,
     onTogglePlay: () -> Unit,
-    onSeekPreview: (Long) -> Unit,
-    onSeekCommit: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
         tonalElevation = 4.dp,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().clickable { onOpen() },
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Column {
+            if (durationMs > 0L) {
+                val progress = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                Box(modifier = Modifier.fillMaxWidth().height(2.dp).background(MaterialTheme.colorScheme.surface)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress)
+                            .height(2.dp)
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
+                }
+            }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 ArtworkImage(
                     artworkId = track.artworkId,
                     client = client,
-                    size = 40.dp,
+                    size = 44.dp,
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         track.title,
                         style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        "${track.artist}${if (track.codec.isNotEmpty()) " · ${track.codec.uppercase()}" else ""}",
+                        track.artist,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = onPrev) { Text("⏮") }
-                    Button(onClick = onTogglePlay) {
-                        Text(if (isPlaying) "Pause" else "Play")
-                    }
-                    TextButton(onClick = onNext) { Text("⏭") }
+                Spacer(Modifier.width(4.dp))
+                TextButton(onClick = onTogglePlay) {
+                    Text(if (isPlaying) "Pause" else "Play")
+                }
+                TextButton(onClick = onNext) {
+                    Text("⏭")
                 }
             }
-            if (durationMs > 0L) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(formatTime(positionMs), style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
+
+@Composable
+private fun NowPlayingScreen(
+    track: TrackDto,
+    client: EnfiladeClient,
+    isPlaying: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    repeatMode: RepeatMode,
+    queuePosition: String,
+    onClose: () -> Unit,
+    onCycleRepeat: () -> Unit,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onSeekPreview: (Long) -> Unit,
+    onSeekCommit: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    isFavorite: Boolean,
+    onToggleFavorite: () -> Unit,
+    onOpenSource: () -> Unit,
+    onOpenArtist: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val dismissThresholdPx = remember(density) { with(density) { 150.dp.toPx() } }
+    var rawDragPx by remember { mutableStateOf(0f) }
+    val animatedOffsetPx by animateFloatAsState(targetValue = rawDragPx, label = "npDragOffset")
+    val dragProgress = (rawDragPx / (dismissThresholdPx * 1.5f)).coerceIn(0f, 1f)
+
+    Surface(
+        color = MaterialTheme.colorScheme.background,
+        shape = RoundedCornerShape(topStart = (dragProgress * 28f).dp, topEnd = (dragProgress * 28f).dp),
+        tonalElevation = if (rawDragPx > 0f) 8.dp else 0.dp,
+        modifier = Modifier
+            .fillMaxSize()
+            .offset { IntOffset(0, animatedOffsetPx.roundToInt()) }
+            .pointerInput(dismissThresholdPx) {
+                detectVerticalDragGestures(
+                    onDragEnd = {
+                        if (rawDragPx >= dismissThresholdPx) {
+                            rawDragPx = 0f
+                            onClose()
+                        } else {
+                            rawDragPx = 0f
+                        }
+                    },
+                    onDragCancel = { rawDragPx = 0f },
+                    onVerticalDrag = { _, dragAmount ->
+                        rawDragPx = (rawDragPx + dragAmount).coerceAtLeast(0f)
+                    },
+                )
+            },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(40.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                TextButton(onClick = onClose) {
+                    Text("↓ Close")
+                }
+                if (queuePosition.isNotEmpty()) {
+                    Text(
+                        queuePosition,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onToggleFavorite) {
+                        Text(if (isFavorite) "♥" else "♡", style = MaterialTheme.typography.titleMedium)
+                    }
+                    TextButton(onClick = onAddToPlaylist) {
+                        Text("+ Playlist")
+                    }
+                }
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                ArtworkImage(
+                    artworkId = track.artworkId,
+                    client = client,
+                    size = 280.dp,
+                )
+                Spacer(Modifier.height(24.dp))
+                Text(
+                    track.title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { onOpenSource() },
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    track.artist,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { onOpenArtist() },
+                )
+                if (track.albumTitle.isNotEmpty() || track.codec.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        listOfNotNull(
+                            track.albumTitle.ifBlank { null },
+                            track.codec.ifBlank { null }?.uppercase(),
+                        ).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (durationMs > 0L) {
                     Slider(
                         value = positionMs.coerceIn(0L, durationMs).toFloat(),
                         onValueChange = { onSeekPreview(it.toLong()) },
                         onValueChangeFinished = onSeekCommit,
                         valueRange = 0f..durationMs.toFloat(),
-                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                    Text(formatTime(durationMs), style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(formatTime(positionMs), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatTime(durationMs), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    TextButton(onClick = onCycleRepeat) {
+                        Text(
+                            when (repeatMode) {
+                                RepeatMode.Off -> "↻ Off"
+                                RepeatMode.All -> "↻ All"
+                                RepeatMode.One -> "↻ 1"
+                            },
+                        )
+                    }
+                    TextButton(onClick = onPrev) { Text("⏮", style = MaterialTheme.typography.titleLarge) }
+                    Button(
+                        onClick = onTogglePlay,
+                        modifier = Modifier.height(56.dp),
+                    ) {
+                        Text(if (isPlaying) "Pause" else "Play", style = MaterialTheme.typography.titleMedium)
+                    }
+                    TextButton(onClick = onNext) { Text("⏭", style = MaterialTheme.typography.titleLarge) }
+                }
+                Spacer(Modifier.height(12.dp))
             }
         }
     }
