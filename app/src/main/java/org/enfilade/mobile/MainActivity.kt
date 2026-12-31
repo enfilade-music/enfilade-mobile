@@ -91,7 +91,10 @@ import org.enfilade.mobile.api.PlaylistDto
 import org.enfilade.mobile.api.TrackDto
 import org.enfilade.mobile.playback.EnfiladeLibraryCache
 import org.enfilade.mobile.playback.EnfiladeMediaService
+import org.enfilade.mobile.playback.KeyValueStore
 import org.enfilade.mobile.playback.OfflineCache
+import org.enfilade.mobile.playback.OfflineScrobbleQueue
+import org.enfilade.mobile.playback.PendingPlaybackEvent
 import org.enfilade.mobile.player.QueueEngine
 import org.enfilade.mobile.player.QueueItem
 import org.enfilade.mobile.player.RepeatMode
@@ -204,6 +207,28 @@ private fun EnfiladeApp() {
     }
     val queueEngine = remember { QueueEngine() }
     val offlineCache = remember(context) { OfflineCache(java.io.File(context.filesDir, "offline_audio")) }
+    val scrobbleQueue = remember(prefs) {
+        OfflineScrobbleQueue(
+            object : KeyValueStore {
+                override fun getString(key: String): String? = prefs.getString(key, null)
+                override fun putString(key: String, value: String) {
+                    prefs.edit().putString(key, value).apply()
+                }
+            },
+        )
+    }
+
+    fun recordOrQueueEvent(trackId: String, playedMs: Long, positionMs: Long, completed: Boolean) {
+        val startedAt = java.time.Instant.now().toString()
+        scope.launch(Dispatchers.IO) {
+            val ok = runCatching {
+                client.recordPlaybackEvent(trackId, playedMs, positionMs, completed, startedAt)
+            }.isSuccess
+            if (!ok) {
+                scrobbleQueue.enqueue(PendingPlaybackEvent(trackId, playedMs, positionMs, completed, startedAt))
+            }
+        }
+    }
 
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "http://127.0.0.1:8081") ?: "http://127.0.0.1:8081") }
     var username by remember { mutableStateOf(prefs.getString("username", "admin") ?: "admin") }
@@ -429,6 +454,13 @@ private fun EnfiladeApp() {
                 albums = loadedAlbums
                 tracks = loadedTracks
                 loadPlaylistsAndFavorites()
+                withContext(Dispatchers.IO) {
+                    scrobbleQueue.flush { ev ->
+                        runCatching {
+                            client.recordPlaybackEvent(ev.trackId, ev.playedMs, ev.positionMs, ev.completed, ev.startedAt)
+                        }.isSuccess
+                    }
+                }
                 EnfiladeLibraryCache.client = client
                 EnfiladeLibraryCache.albums = loadedAlbums
                 EnfiladeLibraryCache.tracks = loadedTracks
@@ -490,9 +522,7 @@ private fun EnfiladeApp() {
             val finished = nowPlaying
             if (finished != null) {
                 scrobbledTrackId = null
-                scope.launch(Dispatchers.IO) {
-                    runCatching { client.recordPlaybackEvent(finished.id, finished.durationMs, finished.durationMs, true) }
-                }
+                recordOrQueueEvent(finished.id, finished.durationMs, finished.durationMs, true)
             }
         }
         if (queueEngine.next(fromTrackEnd = fromTrackEnd)) {
@@ -548,9 +578,7 @@ private fun EnfiladeApp() {
                 if (positionMs >= scrobbleThresholdMs(effectiveDur)) {
                     scrobbledTrackId = np.id
                     val played = positionMs
-                    scope.launch(Dispatchers.IO) {
-                        runCatching { client.recordPlaybackEvent(np.id, played, played, false) }
-                    }
+                    recordOrQueueEvent(np.id, played, played, false)
                 }
             }
             delay(if (isPlaying) 400L else 1000L)
