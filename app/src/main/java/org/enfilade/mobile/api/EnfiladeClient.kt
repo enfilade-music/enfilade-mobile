@@ -287,31 +287,43 @@ class EnfiladeClient(
         }
     }
 
-    private fun tryRefresh(): Boolean {
-        if (refreshToken.isEmpty()) return false
-        val body = JSONObject().put("refresh_token", refreshToken).toString()
-        val resp = request("POST", "/api/v1/auth/refresh", body, auth = false, retried = true)
-            ?: return false
-        val json = JSONObject(resp)
-        accessToken = json.optString("access_token")
-        refreshToken = json.optString("refresh_token")
-        onTokensChanged?.invoke(accessToken, refreshToken)
-        return accessToken.isNotEmpty()
+    private val refreshLock = Any()
+
+    private fun tryRefresh(failedAccessToken: String = accessToken): Boolean {
+        synchronized(refreshLock) {
+            // Another concurrent request already rotated tokens while we waited on the lock.
+            if (accessToken.isNotEmpty() && accessToken != failedAccessToken) {
+                return true
+            }
+            if (refreshToken.isEmpty()) return false
+            val body = JSONObject().put("refresh_token", refreshToken).toString()
+            val resp = request("POST", "/api/v1/auth/refresh", body, auth = false, retried = true)
+                ?: return false
+            val json = JSONObject(resp)
+            val newAccess = json.optString("access_token")
+            val newRefresh = json.optString("refresh_token")
+            if (newAccess.isEmpty()) return false
+            accessToken = newAccess
+            if (newRefresh.isNotEmpty()) refreshToken = newRefresh
+            onTokensChanged?.invoke(accessToken, refreshToken)
+            return true
+        }
     }
 
     private fun requestBytes(path: String, retried: Boolean = false): ByteArray? {
+        val usedToken = accessToken
         val url = URL(baseUrl.trimEnd('/') + path)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 15_000
-            if (accessToken.isNotEmpty()) {
-                setRequestProperty("Authorization", "Bearer $accessToken")
+            if (usedToken.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer $usedToken")
             }
         }
         return try {
             val code = conn.responseCode
-            if (code == 401 && !retried && tryRefresh()) {
+            if (code == 401 && !retried && tryRefresh(usedToken)) {
                 return requestBytes(path, retried = true)
             }
             if (code !in 200..299) return null
@@ -330,13 +342,14 @@ class EnfiladeClient(
         auth: Boolean = true,
         retried: Boolean = false,
     ): String? {
+        val usedToken = accessToken
         val url = URL(baseUrl.trimEnd('/') + path)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 10_000
             readTimeout = 15_000
-            if (auth && accessToken.isNotEmpty()) {
-                setRequestProperty("Authorization", "Bearer $accessToken")
+            if (auth && usedToken.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer $usedToken")
             }
             if (body != null) {
                 doOutput = true
@@ -348,7 +361,7 @@ class EnfiladeClient(
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val code = conn.responseCode
-            if (code == 401 && auth && !retried && tryRefresh()) {
+            if (code == 401 && auth && !retried && tryRefresh(usedToken)) {
                 return request(method, path, body, auth, retried = true)
             }
             if (code !in 200..299) {
