@@ -1,9 +1,13 @@
 package org.enfilade.mobile
 
 import android.content.ComponentName
+import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,7 +50,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -53,6 +62,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -67,6 +77,7 @@ import kotlinx.coroutines.withContext
 import org.enfilade.mobile.api.AlbumDto
 import org.enfilade.mobile.api.EnfiladeClient
 import org.enfilade.mobile.api.TrackDto
+import org.enfilade.mobile.playback.EnfiladeLibraryCache
 import org.enfilade.mobile.playback.EnfiladeMediaService
 import org.enfilade.mobile.player.QueueEngine
 import org.enfilade.mobile.player.QueueItem
@@ -99,6 +110,8 @@ private enum class AlbumSort(val label: String) {
     Title("Title"),
 }
 
+private val artworkCache = LruCache<String, ImageBitmap>(120)
+
 private fun formatTime(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
     val min = totalSec / 60L
@@ -123,15 +136,25 @@ class MainActivity : ComponentActivity() {
 private fun EnfiladeApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val client = remember { EnfiladeClient() }
-    val queueEngine = remember { QueueEngine() }
     val prefs = remember(context) { context.getSharedPreferences("enfilade_prefs", android.content.Context.MODE_PRIVATE) }
+    val client = remember {
+        EnfiladeClient().apply {
+            onTokensChanged = { access, refresh ->
+                prefs.edit()
+                    .putString("access_token", access)
+                    .putString("refresh_token", refresh)
+                    .apply()
+            }
+        }
+    }
+    val queueEngine = remember { QueueEngine() }
 
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "http://127.0.0.1:8081") ?: "http://127.0.0.1:8081") }
     var username by remember { mutableStateOf(prefs.getString("username", "admin") ?: "admin") }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var authed by remember { mutableStateOf(false) }
+    var restoringSession by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     var tab by remember { mutableStateOf(Tab.Albums) }
@@ -148,6 +171,8 @@ private fun EnfiladeApp() {
     var nowPlaying by remember { mutableStateOf<TrackDto?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
     var positionMs by remember { mutableLongStateOf(0L) }
+    var transcodeOffsetMs by remember { mutableLongStateOf(0L) }
+    var isSeeking by remember { mutableStateOf(false) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
 
@@ -166,14 +191,18 @@ private fun EnfiladeApp() {
         }
     }
 
-    fun startTrackAtIndex(list: List<TrackDto>, index: Int) {
+    fun startTrackAtIndex(list: List<TrackDto>, index: Int, startMs: Long = 0L) {
         val c = controller ?: return
         val target = list.getOrNull(index) ?: return
+        val isTranscodedAlac = target.codec.equals("alac", ignoreCase = true)
         nowPlaying = target
-        positionMs = 0L
+        transcodeOffsetMs = if (isTranscodedAlac) startMs else 0L
+        positionMs = startMs
         durationMs = target.durationMs
         scope.launch {
-            val url = withContext(Dispatchers.IO) { client.issueStreamUrl(target.id, target.codec) } ?: return@launch
+            val url = withContext(Dispatchers.IO) {
+                client.issueStreamUrl(target.id, target.codec, if (isTranscodedAlac) startMs else 0L)
+            } ?: return@launch
             val item = MediaItem.Builder()
                 .setMediaId(target.id)
                 .setUri(url)
@@ -187,7 +216,45 @@ private fun EnfiladeApp() {
                 .build()
             c.setMediaItem(item)
             c.prepare()
+            if (!isTranscodedAlac && startMs > 0L) {
+                c.seekTo(startMs)
+            }
             c.play()
+        }
+    }
+
+    fun seekToPosition(targetMs: Long) {
+        val np = nowPlaying ?: return
+        if (np.codec.equals("alac", ignoreCase = true)) {
+            startTrackAtIndex(activeQueueTracks.ifEmpty { listOf(np) }, if (activeQueueTracks.isEmpty()) 0 else queueEngine.currentIndex, targetMs)
+        } else {
+            controller?.seekTo(targetMs)
+            positionMs = targetMs
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val savedAccess = prefs.getString("access_token", "").orEmpty()
+        val savedRefresh = prefs.getString("refresh_token", "").orEmpty()
+        if (savedAccess.isNotEmpty() || savedRefresh.isNotEmpty()) {
+            restoringSession = true
+            client.baseUrl = serverUrl.trim()
+            client.restoreSession(savedAccess, savedRefresh)
+            val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
+                if (savedAccess.isEmpty() && savedRefresh.isNotEmpty()) {
+                    if (!client.refreshSession()) return@withContext emptyList<AlbumDto>() to emptyList<TrackDto>()
+                }
+                client.listAllAlbums() to client.listAllTracks()
+            }
+            if (loadedAlbums.isNotEmpty() || loadedTracks.isNotEmpty()) {
+                albums = loadedAlbums
+                tracks = loadedTracks
+                EnfiladeLibraryCache.client = client
+                EnfiladeLibraryCache.albums = loadedAlbums
+                EnfiladeLibraryCache.tracks = loadedTracks
+                authed = true
+            }
+            restoringSession = false
         }
     }
 
@@ -237,12 +304,14 @@ private fun EnfiladeApp() {
         onDispose { c.removeListener(listener) }
     }
 
-    LaunchedEffect(controller, isPlaying) {
+    LaunchedEffect(controller, isPlaying, isSeeking, transcodeOffsetMs) {
         val c = controller ?: return@LaunchedEffect
         while (true) {
-            positionMs = c.currentPosition.coerceAtLeast(0L)
+            if (!isSeeking) {
+                positionMs = (transcodeOffsetMs + c.currentPosition).coerceAtLeast(0L)
+            }
             val d = c.duration
-            if (d > 0L) durationMs = d
+            if (d > 0L && transcodeOffsetMs == 0L) durationMs = d
             delay(if (isPlaying) 400L else 1000L)
         }
     }
@@ -304,6 +373,7 @@ private fun EnfiladeApp() {
             Spacer(Modifier.height(16.dp))
             Button(
                 modifier = Modifier.fillMaxWidth().height(48.dp),
+                enabled = !restoringSession,
                 onClick = {
                     error = null
                     client.baseUrl = serverUrl.trim()
@@ -320,6 +390,9 @@ private fun EnfiladeApp() {
                             }
                             albums = loadedAlbums
                             tracks = loadedTracks
+                            EnfiladeLibraryCache.client = client
+                            EnfiladeLibraryCache.albums = loadedAlbums
+                            EnfiladeLibraryCache.tracks = loadedTracks
                             authed = true
                         } else {
                             error = client.lastError ?: "Login failed. Check URL and credentials."
@@ -327,7 +400,7 @@ private fun EnfiladeApp() {
                     }
                 },
             ) {
-                Text("Connect & Sign In")
+                Text(if (restoringSession) "Restoring session..." else "Connect & Sign In")
             }
         }
         return
@@ -339,6 +412,7 @@ private fun EnfiladeApp() {
                 nowPlaying?.let { np ->
                     MiniPlayerBar(
                         track = np,
+                        client = client,
                         isPlaying = isPlaying,
                         positionMs = positionMs,
                         durationMs = durationMs.coerceAtLeast(np.durationMs),
@@ -348,9 +422,13 @@ private fun EnfiladeApp() {
                             val c = controller ?: return@MiniPlayerBar
                             if (c.isPlaying) c.pause() else c.play()
                         },
-                        onSeek = { targetMs ->
-                            controller?.seekTo(targetMs)
+                        onSeekPreview = { targetMs ->
+                            isSeeking = true
                             positionMs = targetMs
+                        },
+                        onSeekCommit = {
+                            isSeeking = false
+                            seekToPosition(positionMs)
                         },
                     )
                 }
@@ -425,10 +503,16 @@ private fun EnfiladeApp() {
                                             },
                                     ) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
+                                            ArtworkImage(
+                                                artworkId = al.artworkId,
+                                                client = client,
+                                                size = 48.dp,
+                                            )
+                                            Spacer(Modifier.width(12.dp))
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     al.title,
@@ -461,12 +545,22 @@ private fun EnfiladeApp() {
                             TextButton(onClick = { selectedAlbum = null }) {
                                 Text("← Albums")
                             }
-                            Text(album.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                            Text(
-                                "${album.artistName} · ${albumTracks.size} tracks",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ArtworkImage(
+                                    artworkId = album.artworkId,
+                                    client = client,
+                                    size = 72.dp,
+                                )
+                                Spacer(Modifier.width(14.dp))
+                                Column {
+                                    Text(album.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "${album.artistName} · ${albumTracks.size} tracks",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                             Spacer(Modifier.height(10.dp))
                             if (albumTracks.isNotEmpty()) {
                                 Button(onClick = { playFromList(albumTracks, 0) }) {
@@ -606,15 +700,57 @@ private fun TrackList(
 }
 
 @Composable
+private fun ArtworkImage(
+    artworkId: String,
+    client: EnfiladeClient,
+    size: Dp,
+) {
+    var bitmap by remember(artworkId) { mutableStateOf(artworkCache.get(artworkId)) }
+    LaunchedEffect(artworkId) {
+        if (artworkId.isNotEmpty() && bitmap == null) {
+            val loaded = withContext(Dispatchers.IO) {
+                val bytes = client.fetchArtworkBytes(artworkId) ?: return@withContext null
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+            if (loaded != null) {
+                artworkCache.put(artworkId, loaded)
+                bitmap = loaded
+            }
+        }
+    }
+    val img = bitmap
+    if (img != null) {
+        Image(
+            bitmap = img,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.size(size).clip(RoundedCornerShape(8.dp)),
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("♪", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
 private fun MiniPlayerBar(
     track: TrackDto,
+    client: EnfiladeClient,
     isPlaying: Boolean,
     positionMs: Long,
     durationMs: Long,
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onTogglePlay: () -> Unit,
-    onSeek: (Long) -> Unit,
+    onSeekPreview: (Long) -> Unit,
+    onSeekCommit: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -627,6 +763,12 @@ private fun MiniPlayerBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                ArtworkImage(
+                    artworkId = track.artworkId,
+                    client = client,
+                    size = 40.dp,
+                )
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         track.title,
@@ -658,7 +800,8 @@ private fun MiniPlayerBar(
                     Text(formatTime(positionMs), style = MaterialTheme.typography.labelSmall)
                     Slider(
                         value = positionMs.coerceIn(0L, durationMs).toFloat(),
-                        onValueChange = { onSeek(it.toLong()) },
+                        onValueChange = { onSeekPreview(it.toLong()) },
+                        onValueChangeFinished = onSeekCommit,
                         valueRange = 0f..durationMs.toFloat(),
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                     )

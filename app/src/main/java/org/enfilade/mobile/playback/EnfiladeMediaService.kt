@@ -9,8 +9,24 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionError
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
+import org.enfilade.mobile.api.AlbumDto
+import org.enfilade.mobile.api.EnfiladeClient
+import org.enfilade.mobile.api.TrackDto
+
+/**
+ * Shared in-memory snapshot populated by MainActivity so Android Auto can
+ * browse Albums and Tracks directly through EnfiladeMediaService.
+ */
+object EnfiladeLibraryCache {
+    @Volatile var client: EnfiladeClient? = null
+    @Volatile var albums: List<AlbumDto> = emptyList()
+    @Volatile var tracks: List<TrackDto> = emptyList()
+}
 
 /**
  * Media3 MediaLibraryService providing:
@@ -56,23 +72,122 @@ class EnfiladeMediaService : MediaLibraryService() {
         super.onDestroy()
     }
 
+    private fun browsableItem(id: String, title: String, subtitle: String? = null): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .build(),
+            )
+            .build()
+
+    private fun playableItem(track: TrackDto): MediaItem =
+        MediaItem.Builder()
+            .setMediaId("track:${track.id}")
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .setAlbumTitle(track.albumTitle)
+                    .setIsBrowsable(false)
+                    .setIsPlayable(true)
+                    .build(),
+            )
+            .build()
+
+    private fun paginate(items: List<MediaItem>, page: Int, pageSize: Int): ImmutableList<MediaItem> {
+        if (pageSize <= 0) return ImmutableList.copyOf(items)
+        val from = (page * pageSize).coerceAtLeast(0).coerceAtMost(items.size)
+        val to = (from + pageSize).coerceAtMost(items.size)
+        return ImmutableList.copyOf(items.subList(from, to))
+    }
+
     private val libraryCallback = object : MediaLibrarySession.Callback {
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> {
-            val root = MediaItem.Builder()
-                .setMediaId("root")
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle("enfilade")
-                        .setIsBrowsable(true)
-                        .setIsPlayable(false)
-                        .build(),
-                )
-                .build()
-            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+            return Futures.immediateFuture(LibraryResult.ofItem(browsableItem("root", "enfilade"), params))
+        }
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            return when {
+                parentId == "root" -> {
+                    val nodes = listOf(
+                        browsableItem("albums", "Albums", "${EnfiladeLibraryCache.albums.size}"),
+                        browsableItem("tracks", "Tracks", "${EnfiladeLibraryCache.tracks.size}"),
+                    )
+                    Futures.immediateFuture(LibraryResult.ofItemList(paginate(nodes, page, pageSize), params))
+                }
+
+                parentId == "albums" -> {
+                    val nodes = EnfiladeLibraryCache.albums
+                        .sortedWith(compareBy({ it.artistName.lowercase() }, { it.title.lowercase() }))
+                        .map { browsableItem("album:${it.id}", it.title, it.artistName) }
+                    Futures.immediateFuture(LibraryResult.ofItemList(paginate(nodes, page, pageSize), params))
+                }
+
+                parentId == "tracks" -> {
+                    val nodes = EnfiladeLibraryCache.tracks
+                        .sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
+                        .map { playableItem(it) }
+                    Futures.immediateFuture(LibraryResult.ofItemList(paginate(nodes, page, pageSize), params))
+                }
+
+                parentId.startsWith("album:") -> {
+                    val albumId = parentId.removePrefix("album:")
+                    val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+                    Thread {
+                        val api = EnfiladeLibraryCache.client
+                        val tracks = api?.getAlbumTracks(albumId).orEmpty()
+                        val items = paginate(tracks.map { playableItem(it) }, page, pageSize)
+                        future.set(LibraryResult.ofItemList(items, params))
+                    }.start()
+                    future
+                }
+
+                else -> Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            }
+        }
+
+        override fun onAddMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+        ): ListenableFuture<MutableList<MediaItem>> {
+            val future = SettableFuture.create<MutableList<MediaItem>>()
+            Thread {
+                val api = EnfiladeLibraryCache.client
+                val trackById = EnfiladeLibraryCache.tracks.associateBy { it.id }
+                val resolved = mediaItems.map { item ->
+                    if (item.localConfiguration != null) {
+                        item
+                    } else {
+                        val rawId = item.mediaId.removePrefix("track:")
+                        val codec = trackById[rawId]?.codec.orEmpty()
+                        val url = api?.issueStreamUrl(rawId, codec)
+                        if (url != null) {
+                            item.buildUpon().setUri(url).build()
+                        } else {
+                            item
+                        }
+                    }
+                }.toMutableList()
+                future.set(resolved)
+            }.start()
+            return future
         }
     }
 }

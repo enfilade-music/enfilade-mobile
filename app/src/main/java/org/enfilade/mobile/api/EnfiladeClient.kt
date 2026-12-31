@@ -15,6 +15,7 @@ data class TrackDto(
     val albumTitle: String,
     val durationMs: Long,
     val codec: String,
+    val artworkId: String = "",
 )
 
 data class AlbumDto(
@@ -22,6 +23,7 @@ data class AlbumDto(
     val title: String,
     val artistName: String,
     val trackCount: Int,
+    val artworkId: String = "",
 )
 
 /**
@@ -40,6 +42,21 @@ class EnfiladeClient(
     @Volatile var lastError: String? = null
         private set
 
+    var onTokensChanged: ((accessToken: String, refreshToken: String) -> Unit)? = null
+
+    fun restoreSession(access: String, refresh: String) {
+        accessToken = access
+        refreshToken = refresh
+    }
+
+    fun clearSession() {
+        accessToken = ""
+        refreshToken = ""
+        onTokensChanged?.invoke("", "")
+    }
+
+    fun refreshSession(): Boolean = tryRefresh()
+
     fun login(username: String, password: String): Boolean {
         lastError = null
         val body = JSONObject()
@@ -55,6 +72,7 @@ class EnfiladeClient(
         val json = JSONObject(resp)
         accessToken = json.optString("access_token")
         refreshToken = json.optString("refresh_token")
+        onTokensChanged?.invoke(accessToken, refreshToken)
         return accessToken.isNotEmpty()
     }
 
@@ -70,6 +88,7 @@ class EnfiladeClient(
                         title = o.getString("title"),
                         artistName = o.optString("artist_name", "Unknown Artist"),
                         trackCount = o.optInt("track_count", 0),
+                        artworkId = o.optString("artwork_id", ""),
                     ),
                 )
             }
@@ -114,6 +133,7 @@ class EnfiladeClient(
                         title = o.getString("title"),
                         artistName = o.optString("artist_name", "Unknown Artist"),
                         trackCount = o.optInt("track_count", 0),
+                        artworkId = o.optString("artwork_id", ""),
                     ),
                 )
             }
@@ -136,17 +156,23 @@ class EnfiladeClient(
         return parseTracks(JSONObject(resp).optJSONArray("tracks") ?: JSONArray())
     }
 
-    fun issueStreamUrl(trackId: String, codec: String = ""): String? {
+    fun issueStreamUrl(trackId: String, codec: String = "", startMs: Long = 0L): String? {
         val resp = request("POST", "/api/v1/tracks/$trackId/stream-token") ?: return null
         val token = JSONObject(resp).optString("stream_token")
         if (token.isEmpty()) return null
         val cleanBase = baseUrl.trimEnd('/')
         // Android stock ExoPlayer lacks an ALAC decoder; request lossless FLAC transcode.
         return if (codec.equals("alac", ignoreCase = true)) {
-            "$cleanBase/api/v1/tracks/$trackId/stream?st=$token&mode=transcode&codec=flac"
+            val seekParam = if (startMs > 0L) "&start_ms=$startMs" else ""
+            "$cleanBase/api/v1/tracks/$trackId/stream?st=$token&mode=transcode&codec=flac$seekParam"
         } else {
             "$cleanBase/api/v1/tracks/$trackId/stream?st=$token&mode=direct"
         }
+    }
+
+    fun fetchArtworkBytes(artworkId: String): ByteArray? {
+        if (artworkId.isEmpty()) return null
+        return requestBytes("/api/v1/artwork/${URLEncoder.encode(artworkId, "UTF-8")}")
     }
 
     private fun parseTracks(items: JSONArray): List<TrackDto> = buildList(items.length()) {
@@ -172,6 +198,7 @@ class EnfiladeClient(
                     albumTitle = o.optString("album_title", ""),
                     durationMs = o.optLong("duration_ms", 0L),
                     codec = codec,
+                    artworkId = o.optString("artwork_id", ""),
                 ),
             )
         }
@@ -185,7 +212,32 @@ class EnfiladeClient(
         val json = JSONObject(resp)
         accessToken = json.optString("access_token")
         refreshToken = json.optString("refresh_token")
+        onTokensChanged?.invoke(accessToken, refreshToken)
         return accessToken.isNotEmpty()
+    }
+
+    private fun requestBytes(path: String, retried: Boolean = false): ByteArray? {
+        val url = URL(baseUrl.trimEnd('/') + path)
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            if (accessToken.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+        }
+        return try {
+            val code = conn.responseCode
+            if (code == 401 && !retried && tryRefresh()) {
+                return requestBytes(path, retried = true)
+            }
+            if (code !in 200..299) return null
+            conn.inputStream.use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun request(
