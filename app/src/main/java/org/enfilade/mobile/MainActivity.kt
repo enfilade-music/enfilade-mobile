@@ -8,8 +8,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -190,6 +192,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EnfiladeApp() {
     val context = LocalContext.current
@@ -1043,14 +1046,28 @@ private fun EnfiladeApp() {
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable {
-                                                selectedAlbum = al
-                                                scope.launch {
-                                                    albumTracks = withContext(Dispatchers.IO) {
-                                                        client.getAlbumTracks(al.id)
+                                            .combinedClickable(
+                                                onClick = {
+                                                    selectedAlbum = al
+                                                    scope.launch {
+                                                        albumTracks = withContext(Dispatchers.IO) {
+                                                            client.getAlbumTracks(al.id)
+                                                        }
                                                     }
-                                                }
-                                            },
+                                                },
+                                                onLongClick = {
+                                                    if (al.artworkId.isEmpty()) {
+                                                        scope.launch {
+                                                            val fetched = withContext(Dispatchers.IO) {
+                                                                client.fetchAlbumArtwork(al.id)
+                                                            }
+                                                            if (fetched != null) {
+                                                                runCatching { refreshLibrary() }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            ),
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(12.dp),

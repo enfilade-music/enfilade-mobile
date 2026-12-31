@@ -183,6 +183,12 @@ class EnfiladeClient(
         return requestBytes("/api/v1/artwork/${URLEncoder.encode(artworkId, "UTF-8")}")
     }
 
+    fun fetchAlbumArtwork(albumId: String): String? {
+        if (albumId.isEmpty()) return null
+        val resp = request("POST", "/api/v1/albums/${URLEncoder.encode(albumId, "UTF-8")}/fetch-artwork", "{}") ?: return null
+        return runCatching { JSONObject(resp).optString("artwork_id").ifBlank { null } }.getOrNull()
+    }
+
     fun downloadTrackBytes(trackId: String): ByteArray? {
         if (trackId.isEmpty()) return null
         val path = "/api/v1/tracks/${URLEncoder.encode(trackId, "UTF-8")}/stream?mode=direct"
