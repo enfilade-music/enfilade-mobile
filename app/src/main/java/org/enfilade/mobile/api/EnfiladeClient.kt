@@ -238,14 +238,16 @@ class EnfiladeClient(
         request("DELETE", "/api/v1/playlists/${URLEncoder.encode(id, "UTF-8")}")
     }
 
-    fun recordPlaybackEvent(trackId: String, playedMs: Long, positionMs: Long, completed: Boolean) {
-        val body = JSONObject()
+    fun recordPlaybackEvent(trackId: String, playedMs: Long, positionMs: Long, completed: Boolean, startedAt: String? = null) {
+        val obj = JSONObject()
             .put("track_id", trackId)
             .put("played_ms", playedMs)
             .put("position_ms", positionMs)
             .put("completed", completed)
-            .toString()
-        request("POST", "/api/v1/playback/events", body)
+        if (!startedAt.isNullOrBlank()) {
+            obj.put("started_at", startedAt)
+        }
+        request("POST", "/api/v1/playback/events", obj.toString())
     }
 
     private fun parseTracks(items: JSONArray): List<TrackDto> = buildList(items.length()) {
