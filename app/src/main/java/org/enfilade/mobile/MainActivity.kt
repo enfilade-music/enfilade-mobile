@@ -437,6 +437,28 @@ private fun EnfiladeApp() {
         }
     }
 
+    suspend fun refreshLibrary() {
+        val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
+            client.listAllAlbums() to client.listAllTracks()
+        }
+        if (loadedAlbums.isNotEmpty() || loadedTracks.isNotEmpty()) {
+            albums = loadedAlbums
+            tracks = loadedTracks
+            loadPlaylistsAndFavorites()
+            EnfiladeLibraryCache.client = client
+            EnfiladeLibraryCache.albums = loadedAlbums
+            EnfiladeLibraryCache.tracks = loadedTracks
+        }
+    }
+
+    LaunchedEffect(authed) {
+        if (!authed) return@LaunchedEffect
+        while (true) {
+            delay(30_000L)
+            runCatching { refreshLibrary() }
+        }
+    }
+
     LaunchedEffect(Unit) {
         val savedAccess = prefs.getString("access_token", "").orEmpty()
         val savedRefresh = prefs.getString("refresh_token", "").orEmpty()
@@ -800,8 +822,13 @@ private fun EnfiladeApp() {
                                     fontWeight = FontWeight.Bold,
                                 )
                                 if (tracks.isNotEmpty()) {
-                                    Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
-                                        Text("Shuffle")
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(onClick = { scope.launch { runCatching { refreshLibrary() } } }) {
+                                            Text("↻")
+                                        }
+                                        Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
+                                            Text("Shuffle")
+                                        }
                                     }
                                 }
                             }
@@ -1132,8 +1159,13 @@ private fun EnfiladeApp() {
                                     Text("Sort: ${trackSort.label}")
                                 }
                                 if (tracks.isNotEmpty()) {
-                                    Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
-                                        Text("Shuffle")
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(onClick = { scope.launch { runCatching { refreshLibrary() } } }) {
+                                            Text("↻")
+                                        }
+                                        Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
+                                            Text("Shuffle")
+                                        }
                                     }
                                 }
                             }
