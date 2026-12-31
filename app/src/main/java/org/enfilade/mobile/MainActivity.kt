@@ -259,6 +259,7 @@ private fun EnfiladeApp() {
     var selectedPlaylistTrackIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingPlaylistTrack by remember { mutableStateOf<TrackDto?>(null) }
     var pendingDeletePlaylist by remember { mutableStateOf<PlaylistDto?>(null) }
+    var pendingAlbumMenu by remember { mutableStateOf<AlbumDto?>(null) }
     var showNowPlaying by remember { mutableStateOf(false) }
     var playSource by remember { mutableStateOf<PlaySource?>(null) }
     var repeatMode by remember { mutableStateOf(RepeatMode.Off) }
@@ -704,6 +705,7 @@ private fun EnfiladeApp() {
     BackHandler(
         enabled = pendingPlaylistTrack != null ||
             pendingDeletePlaylist != null ||
+            pendingAlbumMenu != null ||
             showNowPlaying ||
             selectedAlbum != null ||
             selectedArtist != null ||
@@ -713,6 +715,7 @@ private fun EnfiladeApp() {
         when {
             pendingPlaylistTrack != null -> pendingPlaylistTrack = null
             pendingDeletePlaylist != null -> pendingDeletePlaylist = null
+            pendingAlbumMenu != null -> pendingAlbumMenu = null
             showNowPlaying -> showNowPlaying = false
             selectedAlbum != null -> selectedAlbum = null
             selectedArtist != null -> selectedArtist = null
@@ -1056,16 +1059,7 @@ private fun EnfiladeApp() {
                                                     }
                                                 },
                                                 onLongClick = {
-                                                    if (al.artworkId.isEmpty()) {
-                                                        scope.launch {
-                                                            val fetched = withContext(Dispatchers.IO) {
-                                                                client.fetchAlbumArtwork(al.id)
-                                                            }
-                                                            if (fetched != null) {
-                                                                runCatching { refreshLibrary() }
-                                                            }
-                                                        }
-                                                    }
+                                                    pendingAlbumMenu = al
                                                 },
                                             ),
                                     ) {
@@ -1454,6 +1448,53 @@ private fun EnfiladeApp() {
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeletePlaylist = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    val menuAlbum = pendingAlbumMenu
+    if (menuAlbum != null) {
+        AlertDialog(
+            onDismissRequest = { pendingAlbumMenu = null },
+            title = { Text(menuAlbum.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            pendingAlbumMenu = null
+                            scope.launch {
+                                val list = withContext(Dispatchers.IO) { client.getAlbumTracks(menuAlbum.id) }
+                                if (list.isNotEmpty()) playFromList(list, 0, PlaySource.Album(menuAlbum, selectedArtist))
+                            }
+                        },
+                    ) { Text("Play Album") }
+                    TextButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            pendingAlbumMenu = null
+                            scope.launch {
+                                val list = withContext(Dispatchers.IO) { client.getAlbumTracks(menuAlbum.id) }
+                                if (list.isNotEmpty()) playFromList(list.shuffled(), 0, PlaySource.Album(menuAlbum, selectedArtist))
+                            }
+                        },
+                    ) { Text("Shuffle Album") }
+                    if (menuAlbum.artworkId.isEmpty()) {
+                        TextButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                pendingAlbumMenu = null
+                                scope.launch {
+                                    val fetched = withContext(Dispatchers.IO) { client.fetchAlbumArtwork(menuAlbum.id) }
+                                    if (fetched != null) runCatching { refreshLibrary() }
+                                }
+                            },
+                        ) { Text("Fetch Cover Art") }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingAlbumMenu = null }) { Text("Close") }
             },
         )
     }
