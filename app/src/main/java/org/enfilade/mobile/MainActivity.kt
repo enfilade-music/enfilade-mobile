@@ -91,6 +91,7 @@ import org.enfilade.mobile.api.PlaylistDto
 import org.enfilade.mobile.api.TrackDto
 import org.enfilade.mobile.playback.EnfiladeLibraryCache
 import org.enfilade.mobile.playback.EnfiladeMediaService
+import org.enfilade.mobile.playback.OfflineCache
 import org.enfilade.mobile.player.QueueEngine
 import org.enfilade.mobile.player.QueueItem
 import org.enfilade.mobile.player.RepeatMode
@@ -202,6 +203,7 @@ private fun EnfiladeApp() {
         }
     }
     val queueEngine = remember { QueueEngine() }
+    val offlineCache = remember(context) { OfflineCache(java.io.File(context.filesDir, "offline_audio")) }
 
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "http://127.0.0.1:8081") ?: "http://127.0.0.1:8081") }
     var username by remember { mutableStateOf(prefs.getString("username", "admin") ?: "admin") }
@@ -222,6 +224,8 @@ private fun EnfiladeApp() {
     var playlists by remember { mutableStateOf<List<PlaylistDto>>(emptyList()) }
     var favoritePlaylistId by remember { mutableStateOf<String?>(null) }
     var favoriteTrackIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var downloadedIds by remember { mutableStateOf(offlineCache.listDownloadedIds()) }
+    var downloadingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var newPlaylistName by remember { mutableStateOf("") }
     var selectedPlaylist by remember { mutableStateOf<PlaylistDto?>(null) }
     var selectedPlaylistTrackIds by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -290,18 +294,42 @@ private fun EnfiladeApp() {
         }
     }
 
+    fun toggleOfflineDownload(track: TrackDto) {
+        if (downloadingIds.contains(track.id)) return
+        if (downloadedIds.contains(track.id)) {
+            offlineCache.delete(track.id)
+            downloadedIds = offlineCache.listDownloadedIds()
+            return
+        }
+        downloadingIds = downloadingIds + track.id
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                val bytes = client.downloadTrackBytes(track.id) ?: return@withContext false
+                offlineCache.save(track.id, track.codec, bytes)
+                true
+            }
+            downloadingIds = downloadingIds - track.id
+            if (saved) downloadedIds = offlineCache.listDownloadedIds()
+        }
+    }
+
     fun startTrackAtIndex(list: List<TrackDto>, index: Int, startMs: Long = 0L) {
         val c = controller ?: return
         val target = list.getOrNull(index) ?: return
-        val isTranscodedAlac = target.codec.equals("alac", ignoreCase = true)
+        val cachedFile = offlineCache.localFile(target.id)
+        val isTranscodedAlac = cachedFile == null && target.codec.equals("alac", ignoreCase = true)
         nowPlaying = target
         transcodeOffsetMs = if (isTranscodedAlac) startMs else 0L
         positionMs = startMs
         durationMs = target.durationMs
         scope.launch {
-            val url = withContext(Dispatchers.IO) {
-                client.issueStreamUrl(target.id, target.codec, if (isTranscodedAlac) startMs else 0L)
-            } ?: return@launch
+            val url = if (cachedFile != null) {
+                cachedFile.toURI().toString()
+            } else {
+                withContext(Dispatchers.IO) {
+                    client.issueStreamUrl(target.id, target.codec, if (isTranscodedAlac) startMs else 0L)
+                } ?: return@launch
+            }
             val item = MediaItem.Builder()
                 .setMediaId(target.id)
                 .setUri(url)
@@ -1269,6 +1297,9 @@ private fun EnfiladeApp() {
             onAddToPlaylist = { pendingPlaylistTrack = fullScreenTrack },
             isFavorite = favoriteTrackIds.contains(fullScreenTrack.id),
             onToggleFavorite = { toggleFavorite(fullScreenTrack) },
+            isDownloaded = downloadedIds.contains(fullScreenTrack.id),
+            isDownloading = downloadingIds.contains(fullScreenTrack.id),
+            onToggleDownload = { toggleOfflineDownload(fullScreenTrack) },
             onOpenSource = { openPlaySource() },
             onOpenArtist = {
                 val firstArtist = fullScreenTrack.artist.split(",").firstOrNull()?.trim().orEmpty().ifEmpty { "Unknown Artist" }
@@ -1535,6 +1566,9 @@ private fun NowPlayingScreen(
     onAddToPlaylist: () -> Unit,
     isFavorite: Boolean,
     onToggleFavorite: () -> Unit,
+    isDownloaded: Boolean,
+    isDownloading: Boolean,
+    onToggleDownload: () -> Unit,
     onOpenSource: () -> Unit,
     onOpenArtist: () -> Unit,
 ) {
@@ -1600,6 +1634,15 @@ private fun NowPlayingScreen(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onToggleDownload, enabled = !isDownloading) {
+                        Text(
+                            when {
+                                isDownloading -> "…"
+                                isDownloaded -> "✓ Offline"
+                                else -> "↓"
+                            },
+                        )
+                    }
                     TextButton(onClick = onToggleFavorite) {
                         Text(if (isFavorite) "♥" else "♡", style = MaterialTheme.typography.titleMedium)
                     }

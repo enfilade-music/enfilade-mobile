@@ -183,6 +183,12 @@ class EnfiladeClient(
         return requestBytes("/api/v1/artwork/${URLEncoder.encode(artworkId, "UTF-8")}")
     }
 
+    fun downloadTrackBytes(trackId: String): ByteArray? {
+        if (trackId.isEmpty()) return null
+        val path = "/api/v1/tracks/${URLEncoder.encode(trackId, "UTF-8")}/stream?mode=direct"
+        return requestBytes(path)
+    }
+
     fun listPlaylists(): List<PlaylistDto> {
         val resp = request("GET", "/api/v1/playlists") ?: return emptyList()
         val items = JSONObject(resp).optJSONArray("items") ?: return emptyList()
