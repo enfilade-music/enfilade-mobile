@@ -113,7 +113,7 @@ class EnfiladeClient(
         return tracks to next
     }
 
-    fun listAllTracks(pageSize: Int = 200, maxPages: Int = 20): List<TrackDto> {
+    fun listAllTracks(pageSize: Int = 500, maxPages: Int = 20): List<TrackDto> {
         val all = mutableListOf<TrackDto>()
         var cursor = ""
         for (page in 0 until maxPages) {
@@ -125,7 +125,7 @@ class EnfiladeClient(
         return all.distinctBy { it.id }
     }
 
-    fun listAllAlbums(pageSize: Int = 200, maxPages: Int = 20): List<AlbumDto> {
+    fun listAllAlbums(pageSize: Int = 500, maxPages: Int = 20): List<AlbumDto> {
         val all = mutableListOf<AlbumDto>()
         var cursor = ""
         for (page in 0 until maxPages) {

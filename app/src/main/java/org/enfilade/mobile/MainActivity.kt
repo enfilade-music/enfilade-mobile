@@ -84,6 +84,8 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,6 +93,8 @@ import org.enfilade.mobile.api.AlbumDto
 import org.enfilade.mobile.api.EnfiladeClient
 import org.enfilade.mobile.api.PlaylistDto
 import org.enfilade.mobile.api.TrackDto
+import org.enfilade.mobile.playback.CatalogCache
+import org.enfilade.mobile.playback.CatalogSnapshot
 import org.enfilade.mobile.playback.EnfiladeLibraryCache
 import org.enfilade.mobile.playback.EnfiladeMediaService
 import org.enfilade.mobile.playback.KeyValueStore
@@ -210,6 +214,7 @@ private fun EnfiladeApp() {
     }
     val queueEngine = remember { QueueEngine() }
     val offlineCache = remember(context) { OfflineCache(java.io.File(context.filesDir, "offline_audio")) }
+    val catalogCache = remember(context) { CatalogCache(java.io.File(context.filesDir, "catalog_cache.json")) }
     val scrobbleQueue = remember(prefs) {
         OfflineScrobbleQueue(
             object : KeyValueStore {
@@ -238,7 +243,8 @@ private fun EnfiladeApp() {
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var authed by remember { mutableStateOf(false) }
-    var restoringSession by remember { mutableStateOf(false) }
+    var isLoadingLibrary by remember { mutableStateOf(false) }
+    var offlineMode by remember { mutableStateOf(prefs.getBoolean("offline_mode", false)) }
     var error by remember { mutableStateOf<String?>(null) }
 
     var tab by remember { mutableStateOf(Tab.Artists) }
@@ -276,8 +282,21 @@ private fun EnfiladeApp() {
     var durationMs by remember { mutableLongStateOf(0L) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
 
-    val artistsSummary = remember(tracks) {
-        tracks
+    val visibleTracks = remember(tracks, offlineMode, downloadedIds) {
+        if (offlineMode) tracks.filter { downloadedIds.contains(it.id) } else tracks
+    }
+
+    val visibleAlbums = remember(albums, visibleTracks, offlineMode) {
+        if (offlineMode) {
+            val titles = visibleTracks.map { it.albumTitle }.toSet()
+            albums.filter { titles.contains(it.title) }
+        } else {
+            albums
+        }
+    }
+
+    val artistsSummary = remember(visibleTracks) {
+        visibleTracks
             .groupBy { it.artist.ifBlank { "Unknown Artist" } }
             .map { (name, list) ->
                 ArtistSummary(
@@ -290,16 +309,16 @@ private fun EnfiladeApp() {
             .sortedWith(compareBy(artistNameComparator) { it.name })
     }
 
-    val sortedAlbums = remember(albums, albumSort) {
+    val sortedAlbums = remember(visibleAlbums, albumSort) {
         when (albumSort) {
-            AlbumSort.Artist -> albums.sortedWith(compareBy({ artistSortBucket(artistSortKey(it.artistName)) }, { artistSortKey(it.artistName) }, { it.title.lowercase() }))
-            AlbumSort.Title -> albums.sortedBy { it.title.lowercase() }
+            AlbumSort.Artist -> visibleAlbums.sortedWith(compareBy({ artistSortBucket(artistSortKey(it.artistName)) }, { artistSortKey(it.artistName) }, { it.title.lowercase() }))
+            AlbumSort.Title -> visibleAlbums.sortedBy { it.title.lowercase() }
         }
     }
 
-    val sortedTracks = remember(tracks, trackSort) {
+    val sortedTracks = remember(visibleTracks, trackSort) {
         when (trackSort) {
-            TrackSort.Artist -> tracks.sortedWith(
+            TrackSort.Artist -> visibleTracks.sortedWith(
                 compareBy(
                     { artistSortBucket(artistSortKey(it.artist)) },
                     { artistSortKey(it.artist) },
@@ -309,8 +328,8 @@ private fun EnfiladeApp() {
                     { it.title.lowercase() },
                 ),
             )
-            TrackSort.Title -> tracks.sortedBy { it.title.lowercase() }
-            TrackSort.Album -> tracks.sortedWith(
+            TrackSort.Title -> visibleTracks.sortedBy { it.title.lowercase() }
+            TrackSort.Album -> visibleTracks.sortedWith(
                 compareBy(
                     { it.albumTitle.lowercase() },
                     { artistSortBucket(artistSortKey(it.artist)) },
@@ -342,6 +361,44 @@ private fun EnfiladeApp() {
         }
     }
 
+    fun preloadNextTrack(list: List<TrackDto>, currentIndex: Int) {
+        val c = controller ?: return
+        val nextIndex = when {
+            repeatMode == RepeatMode.One -> currentIndex
+            currentIndex + 1 < list.size -> currentIndex + 1
+            repeatMode == RepeatMode.All && list.isNotEmpty() -> 0
+            else -> return
+        }
+        val nextTrack = list.getOrNull(nextIndex) ?: return
+        val cachedFile = offlineCache.localFile(nextTrack.id)
+        if (cachedFile == null && nextTrack.codec.equals("alac", ignoreCase = true)) {
+            return
+        }
+        val currentId = list.getOrNull(currentIndex)?.id
+        scope.launch {
+            val url = if (cachedFile != null) {
+                cachedFile.toURI().toString()
+            } else {
+                withContext(Dispatchers.IO) { client.issueStreamUrl(nextTrack.id, nextTrack.codec, 0L) }
+                    ?: return@launch
+            }
+            // Only append if the same track is still playing and queue doesn't already have a next item.
+            if (nowPlaying?.id != currentId || c.mediaItemCount > 1) return@launch
+            val nextItem = MediaItem.Builder()
+                .setMediaId(nextTrack.id)
+                .setUri(url)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(nextTrack.title)
+                        .setArtist(nextTrack.artist)
+                        .setAlbumTitle(nextTrack.albumTitle)
+                        .build(),
+                )
+                .build()
+            c.addMediaItem(nextItem)
+        }
+    }
+
     fun startTrackAtIndex(list: List<TrackDto>, index: Int, startMs: Long = 0L) {
         val c = controller ?: return
         val target = list.getOrNull(index) ?: return
@@ -351,6 +408,7 @@ private fun EnfiladeApp() {
         transcodeOffsetMs = if (isTranscodedAlac) startMs else 0L
         positionMs = startMs
         durationMs = target.durationMs
+        scrobbledTrackId = null
         scope.launch {
             val url = if (cachedFile != null) {
                 cachedFile.toURI().toString()
@@ -376,6 +434,7 @@ private fun EnfiladeApp() {
                 c.seekTo(startMs)
             }
             c.play()
+            preloadNextTrack(list, index)
         }
     }
 
@@ -441,22 +500,61 @@ private fun EnfiladeApp() {
         }
     }
 
-    suspend fun refreshLibrary() {
-        val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
-            client.listAllAlbums() to client.listAllTracks()
-        }
-        if (loadedAlbums.isNotEmpty() || loadedTracks.isNotEmpty()) {
-            albums = loadedAlbums
-            tracks = loadedTracks
-            loadPlaylistsAndFavorites()
-            EnfiladeLibraryCache.client = client
-            EnfiladeLibraryCache.albums = loadedAlbums
-            EnfiladeLibraryCache.tracks = loadedTracks
+    fun downloadTracksBatch(list: List<TrackDto>) {
+        val pending = list.filter { !downloadedIds.contains(it.id) && !downloadingIds.contains(it.id) }
+        if (pending.isEmpty()) return
+        downloadingIds = downloadingIds + pending.map { it.id }
+        scope.launch {
+            pending.forEach { tr ->
+                val saved = withContext(Dispatchers.IO) {
+                    val bytes = client.downloadTrackBytes(tr.id) ?: return@withContext false
+                    offlineCache.save(tr.id, tr.codec, bytes)
+                    true
+                }
+                downloadingIds = downloadingIds - tr.id
+                if (saved) downloadedIds = offlineCache.listDownloadedIds()
+            }
         }
     }
 
-    LaunchedEffect(authed) {
-        if (!authed) return@LaunchedEffect
+    suspend fun refreshLibrary() {
+        if (offlineMode) return
+        isLoadingLibrary = true
+        try {
+            val (loadedAlbums, loadedTracks) = coroutineScope {
+                val albumsJob = async(Dispatchers.IO) { client.listAllAlbums() }
+                val tracksJob = async(Dispatchers.IO) { client.listAllTracks() }
+                val playlistsJob = async { runCatching { loadPlaylistsAndFavorites() } }
+                val a = albumsJob.await()
+                val t = tracksJob.await()
+                playlistsJob.await()
+                a to t
+            }
+            if (loadedAlbums.isNotEmpty() || loadedTracks.isNotEmpty()) {
+                albums = loadedAlbums
+                tracks = loadedTracks
+                EnfiladeLibraryCache.client = client
+                EnfiladeLibraryCache.albums = loadedAlbums
+                EnfiladeLibraryCache.tracks = loadedTracks
+                withContext(Dispatchers.IO) {
+                    catalogCache.save(CatalogSnapshot(loadedAlbums, loadedTracks, playlists))
+                }
+            }
+        } finally {
+            isLoadingLibrary = false
+        }
+    }
+
+    LaunchedEffect(authed, offlineMode) {
+        if (!authed || offlineMode) return@LaunchedEffect
+        // Flush any queued offline scrobbles without blocking UI or library loading.
+        launch(Dispatchers.IO) {
+            scrobbleQueue.flush { ev ->
+                runCatching {
+                    client.recordPlaybackEvent(ev.trackId, ev.playedMs, ev.positionMs, ev.completed, ev.startedAt)
+                }.isSuccess
+            }
+        }
         while (true) {
             delay(30_000L)
             runCatching { refreshLibrary() }
@@ -467,32 +565,41 @@ private fun EnfiladeApp() {
         val savedAccess = prefs.getString("access_token", "").orEmpty()
         val savedRefresh = prefs.getString("refresh_token", "").orEmpty()
         if (savedAccess.isNotEmpty() || savedRefresh.isNotEmpty()) {
-            restoringSession = true
             client.baseUrl = serverUrl.trim()
             client.restoreSession(savedAccess, savedRefresh)
-            val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
-                if (savedAccess.isEmpty() && savedRefresh.isNotEmpty()) {
-                    if (!client.refreshSession()) return@withContext emptyList<AlbumDto>() to emptyList<TrackDto>()
-                }
-                client.listAllAlbums() to client.listAllTracks()
+            EnfiladeLibraryCache.client = client
+            // Hydrate immediately from disk catalog cache for instant startup & offline browse.
+            val cached = withContext(Dispatchers.IO) { catalogCache.load() }
+            if (cached != null) {
+                albums = cached.albums
+                tracks = cached.tracks
+                playlists = cached.playlists
+                EnfiladeLibraryCache.albums = cached.albums
+                EnfiladeLibraryCache.tracks = cached.tracks
             }
-            if (loadedAlbums.isNotEmpty() || loadedTracks.isNotEmpty()) {
-                albums = loadedAlbums
-                tracks = loadedTracks
-                loadPlaylistsAndFavorites()
-                withContext(Dispatchers.IO) {
-                    scrobbleQueue.flush { ev ->
-                        runCatching {
-                            client.recordPlaybackEvent(ev.trackId, ev.playedMs, ev.positionMs, ev.completed, ev.startedAt)
-                        }.isSuccess
+            authed = true
+            if (offlineMode) return@LaunchedEffect
+            isLoadingLibrary = true
+            launch {
+                val hasToken = if (savedAccess.isEmpty() && savedRefresh.isNotEmpty()) {
+                    withContext(Dispatchers.IO) { client.refreshSession() }
+                } else {
+                    true
+                }
+                if (!hasToken) {
+                    isLoadingLibrary = false
+                    if (cached == null) {
+                        authed = false
+                        error = "Session expired. Please sign in again."
                     }
+                    return@launch
                 }
-                EnfiladeLibraryCache.client = client
-                EnfiladeLibraryCache.albums = loadedAlbums
-                EnfiladeLibraryCache.tracks = loadedTracks
-                authed = true
+                runCatching { refreshLibrary() }
+                if (albums.isEmpty() && tracks.isEmpty() && client.lastError?.startsWith("HTTP 401") == true) {
+                    authed = false
+                    error = "Session expired. Please sign in again."
+                }
             }
-            restoringSession = false
         }
     }
 
@@ -572,12 +679,36 @@ private fun EnfiladeApp() {
         onDispose { MediaController.releaseFuture(future) }
     }
 
-    // Track MediaController state & auto-advance queue on track end.
+    // Track MediaController state, gapless auto-transitions & queue end.
     DisposableEffect(controller) {
         val c = controller ?: return@DisposableEffect onDispose {}
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && mediaItem != null) {
+                    val finished = nowPlaying
+                    if (finished != null) {
+                        scrobbledTrackId = null
+                        recordOrQueueEvent(finished.id, finished.durationMs, finished.durationMs, true)
+                    }
+                    if (queueEngine.next(fromTrackEnd = true)) {
+                        val next = activeQueueTracks.getOrNull(queueEngine.currentIndex)
+                        if (next != null) {
+                            nowPlaying = next
+                            transcodeOffsetMs = 0L
+                            positionMs = 0L
+                            durationMs = next.durationMs
+                            // Drop the finished item so the controller stays compact, then preload the next.
+                            if (c.mediaItemCount > 1 && c.currentMediaItemIndex > 0) {
+                                c.removeMediaItem(0)
+                            }
+                            preloadNextTrack(activeQueueTracks, queueEngine.currentIndex)
+                        }
+                    }
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -668,7 +799,6 @@ private fun EnfiladeApp() {
             Spacer(Modifier.height(16.dp))
             Button(
                 modifier = Modifier.fillMaxWidth().height(48.dp),
-                enabled = !restoringSession,
                 onClick = {
                     error = null
                     client.baseUrl = serverUrl.trim()
@@ -680,23 +810,16 @@ private fun EnfiladeApp() {
                                 .putString("username", username.trim())
                                 .apply()
                             password = ""
-                            val (loadedAlbums, loadedTracks) = withContext(Dispatchers.IO) {
-                                client.listAllAlbums() to client.listAllTracks()
-                            }
-                            albums = loadedAlbums
-                            tracks = loadedTracks
-                            loadPlaylistsAndFavorites()
                             EnfiladeLibraryCache.client = client
-                            EnfiladeLibraryCache.albums = loadedAlbums
-                            EnfiladeLibraryCache.tracks = loadedTracks
                             authed = true
+                            launch { runCatching { refreshLibrary() } }
                         } else {
                             error = client.lastError ?: "Login failed. Check URL and credentials."
                         }
                     }
                 },
             ) {
-                Text(if (restoringSession) "Restoring session..." else "Connect & Sign In")
+                Text("Connect & Sign In")
             }
         }
         return
@@ -801,7 +924,13 @@ private fun EnfiladeApp() {
                             if (albumTracks.isNotEmpty()) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(onClick = { playFromList(albumTracks, 0, PlaySource.Album(album, artistName)) }) { Text("Play Album") }
-                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album, artistName)) }) { Text("Shuffle Album") }
+                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album, artistName)) }) { Text("Shuffle") }
+                                    val allCached = albumTracks.all { downloadedIds.contains(it.id) }
+                                    if (!offlineMode && !allCached) {
+                                        TextButton(onClick = { downloadTracksBatch(albumTracks) }) { Text("↓ Save") }
+                                    } else if (allCached) {
+                                        TextButton(enabled = false, onClick = {}) { Text("✓ Offline") }
+                                    }
                                 }
                                 Spacer(Modifier.height(10.dp))
                             }
@@ -827,18 +956,35 @@ private fun EnfiladeApp() {
                                     style = MaterialTheme.typography.headlineSmall,
                                     fontWeight = FontWeight.Bold,
                                 )
-                                if (tracks.isNotEmpty()) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    TextButton(onClick = {
+                                        val next = !offlineMode
+                                        offlineMode = next
+                                        prefs.edit().putBoolean("offline_mode", next).apply()
+                                    }) {
+                                        Text(if (offlineMode) "Offline" else "Online")
+                                    }
+                                    if (!offlineMode && tracks.isNotEmpty()) {
                                         TextButton(onClick = { scope.launch { runCatching { refreshLibrary() } } }) {
                                             Text("↻")
                                         }
-                                        Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
+                                    }
+                                    if (visibleTracks.isNotEmpty()) {
+                                        Button(onClick = { playFromList(visibleTracks.shuffled(), 0) }) {
                                             Text("Shuffle")
                                         }
                                     }
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
+                            if (isLoadingLibrary && tracks.isEmpty()) {
+                                Text(
+                                    "Loading library...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(artistsSummary, key = { it.name }) { ar ->
                                     Card(
@@ -917,6 +1063,14 @@ private fun EnfiladeApp() {
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
+                            if (isLoadingLibrary && tracks.isEmpty()) {
+                                Text(
+                                    "Loading library...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (artistAlbums.size > 1) {
                                     item {
@@ -1042,6 +1196,14 @@ private fun EnfiladeApp() {
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
+                            if (isLoadingLibrary && tracks.isEmpty()) {
+                                Text(
+                                    "Loading library...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(sortedAlbums, key = { it.id }) { al ->
                                     Card(
@@ -1169,12 +1331,21 @@ private fun EnfiladeApp() {
                                 }) {
                                     Text("Sort: ${trackSort.label}")
                                 }
-                                if (tracks.isNotEmpty()) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    TextButton(onClick = {
+                                        val next = !offlineMode
+                                        offlineMode = next
+                                        prefs.edit().putBoolean("offline_mode", next).apply()
+                                    }) {
+                                        Text(if (offlineMode) "Offline" else "Online")
+                                    }
+                                    if (!offlineMode && tracks.isNotEmpty()) {
                                         TextButton(onClick = { scope.launch { runCatching { refreshLibrary() } } }) {
                                             Text("↻")
                                         }
-                                        Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
+                                    }
+                                    if (visibleTracks.isNotEmpty()) {
+                                        Button(onClick = { playFromList(visibleTracks.shuffled(), 0) }) {
                                             Text("Shuffle")
                                         }
                                     }
@@ -1225,6 +1396,14 @@ private fun EnfiladeApp() {
                                 }) { Text("Create") }
                             }
                             Spacer(Modifier.height(10.dp))
+                            if (isLoadingLibrary && tracks.isEmpty()) {
+                                Text(
+                                    "Loading library...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(playlists, key = { it.id }) { item ->
                                     Card(
