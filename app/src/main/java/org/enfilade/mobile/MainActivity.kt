@@ -717,6 +717,8 @@ private fun EnfiladeApp() {
     // Track MediaController state, gapless auto-transitions & queue end.
     DisposableEffect(controller) {
         val c = controller ?: return@DisposableEffect onDispose {}
+        EnfiladeLibraryCache.onSkipNext = { scope.launch { playNextInQueue() } }
+        EnfiladeLibraryCache.onSkipPrevious = { scope.launch { playPrevInQueue() } }
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing

@@ -1,10 +1,13 @@
 package org.enfilade.mobile.playback
 
+import android.app.PendingIntent
 import android.content.Intent
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
@@ -14,6 +17,7 @@ import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
+import org.enfilade.mobile.MainActivity
 import org.enfilade.mobile.api.AlbumDto
 import org.enfilade.mobile.api.EnfiladeClient
 import org.enfilade.mobile.api.TrackDto
@@ -26,6 +30,8 @@ object EnfiladeLibraryCache {
     @Volatile var client: EnfiladeClient? = null
     @Volatile var albums: List<AlbumDto> = emptyList()
     @Volatile var tracks: List<TrackDto> = emptyList()
+    @Volatile var onSkipNext: (() -> Unit)? = null
+    @Volatile var onSkipPrevious: (() -> Unit)? = null
 }
 
 /**
@@ -39,7 +45,7 @@ class EnfiladeMediaService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
-        val player = ExoPlayer.Builder(this)
+        val exoPlayer = ExoPlayer.Builder(this)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -50,7 +56,58 @@ class EnfiladeMediaService : MediaLibraryService() {
             .setHandleAudioBecomingNoisy(true)
             .build()
 
-        mediaLibrarySession = MediaLibrarySession.Builder(this, player, libraryCallback).build()
+        // Expose Next/Previous commands in system media notification even when ExoPlayer
+        // currently holds only one MediaItem (the app manages the queue via QueueEngine).
+        val player = object : ForwardingPlayer(exoPlayer) {
+            override fun getAvailableCommands(): Player.Commands =
+                super.getAvailableCommands().buildUpon()
+                    .addAll(
+                        Player.COMMAND_SEEK_TO_NEXT,
+                        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                        Player.COMMAND_SEEK_TO_PREVIOUS,
+                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    )
+                    .build()
+
+            override fun isCommandAvailable(command: Int): Boolean = when (command) {
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                -> true
+                else -> super.isCommandAvailable(command)
+            }
+
+            override fun seekToNext() {
+                EnfiladeLibraryCache.onSkipNext?.invoke() ?: super.seekToNext()
+            }
+
+            override fun seekToNextMediaItem() {
+                EnfiladeLibraryCache.onSkipNext?.invoke() ?: super.seekToNextMediaItem()
+            }
+
+            override fun seekToPrevious() {
+                EnfiladeLibraryCache.onSkipPrevious?.invoke() ?: super.seekToPrevious()
+            }
+
+            override fun seekToPreviousMediaItem() {
+                EnfiladeLibraryCache.onSkipPrevious?.invoke() ?: super.seekToPreviousMediaItem()
+            }
+        }
+
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val sessionActivity = PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        mediaLibrarySession = MediaLibrarySession.Builder(this, player, libraryCallback)
+            .setSessionActivity(sessionActivity)
+            .build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
