@@ -216,6 +216,12 @@ private fun EnfiladeApp() {
     }
     val queueEngine = remember { QueueEngine() }
     val offlineCache = remember(context) { OfflineCache(java.io.File(context.filesDir, "offline_audio")) }
+    val autoCache = remember(context) {
+        OfflineCache(
+            java.io.File(context.filesDir, "auto_audio_cache"),
+            maxBytes = 5L * 1024L * 1024L * 1024L,
+        )
+    }
     val catalogCache = remember(context) { CatalogCache(java.io.File(context.filesDir, "catalog_cache.json")) }
     val scrobbleQueue = remember(prefs) {
         OfflineScrobbleQueue(
@@ -266,6 +272,7 @@ private fun EnfiladeApp() {
     var favoritePlaylistId by remember { mutableStateOf<String?>(null) }
     var favoriteTrackIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var downloadedIds by remember { mutableStateOf(offlineCache.listDownloadedIds()) }
+    var autoCachedIds by remember { mutableStateOf(autoCache.listDownloadedIds()) }
     var downloadingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var newPlaylistName by remember { mutableStateOf("") }
     var selectedPlaylist by remember { mutableStateOf<PlaylistDto?>(null) }
@@ -290,8 +297,8 @@ private fun EnfiladeApp() {
     var durationMs by remember { mutableLongStateOf(0L) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
 
-    val visibleTracks = remember(tracks, offlineMode, downloadedIds) {
-        if (offlineMode) tracks.filter { downloadedIds.contains(it.id) } else tracks
+    val visibleTracks = remember(tracks, offlineMode, downloadedIds, autoCachedIds) {
+        if (offlineMode) tracks.filter { downloadedIds.contains(it.id) || autoCachedIds.contains(it.id) } else tracks
     }
 
     val visibleAlbums = remember(albums, visibleTracks, offlineMode) {
@@ -378,7 +385,7 @@ private fun EnfiladeApp() {
             else -> return
         }
         val nextTrack = list.getOrNull(nextIndex) ?: return
-        val cachedFile = offlineCache.localFile(nextTrack.id)
+        val cachedFile = offlineCache.localFile(nextTrack.id) ?: autoCache.localFile(nextTrack.id)
         if (cachedFile == null && nextTrack.codec.equals("alac", ignoreCase = true)) {
             return
         }
@@ -410,7 +417,7 @@ private fun EnfiladeApp() {
     fun startTrackAtIndex(list: List<TrackDto>, index: Int, startMs: Long = 0L) {
         val c = controller ?: return
         val target = list.getOrNull(index) ?: return
-        val cachedFile = offlineCache.localFile(target.id)
+        val cachedFile = offlineCache.localFile(target.id) ?: autoCache.localFile(target.id)
         val isTranscodedAlac = cachedFile == null && target.codec.equals("alac", ignoreCase = true)
         nowPlaying = target
         transcodeOffsetMs = if (isTranscodedAlac) startMs else 0L
@@ -443,6 +450,14 @@ private fun EnfiladeApp() {
             }
             c.play()
             preloadNextTrack(list, index)
+            // Background LRU auto-cache (5 GB cap) for played direct-stream tracks.
+            if (cachedFile == null && !isTranscodedAlac && !offlineMode) {
+                launch(Dispatchers.IO) {
+                    val bytes = client.downloadTrackBytes(target.id) ?: return@launch
+                    autoCache.save(target.id, target.codec, bytes)
+                    autoCachedIds = autoCache.listDownloadedIds()
+                }
+            }
         }
     }
 

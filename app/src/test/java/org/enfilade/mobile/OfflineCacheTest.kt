@@ -32,4 +32,28 @@ class OfflineCacheTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun evictsLeastRecentlyUsedWhenMaxBytesExceeded() {
+        val dir = Files.createTempDirectory("enfilade-lru-test").toFile()
+        try {
+            val cache = OfflineCache(dir, maxBytes = 10L)
+            val f1 = cache.save("t1", "mp3", byteArrayOf(1, 2, 3, 4))
+            f1.setLastModified(1_000L)
+            val f2 = cache.save("t2", "mp3", byteArrayOf(5, 6, 7, 8))
+            f2.setLastModified(2_000L)
+            // Touch t1 so t2 becomes least recently used.
+            assertNotNull(cache.localFile("t1"))
+            f1.setLastModified(3_000L)
+
+            // Saving t3 (4 bytes) brings total to 12 > 10, so t2 must be evicted.
+            cache.save("t3", "mp3", byteArrayOf(9, 10, 11, 12))
+            assertTrue(cache.isDownloaded("t1"))
+            assertFalse(cache.isDownloaded("t2"))
+            assertTrue(cache.isDownloaded("t3"))
+            assertEquals(8L, cache.totalSizeBytes())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
