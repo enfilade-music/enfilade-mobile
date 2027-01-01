@@ -631,6 +631,20 @@ private fun EnfiladeApp() {
         startTrackAtIndex(list, startIndex)
     }
 
+    fun openAlbumByTrack(track: TrackDto) {
+        val match = albums.firstOrNull {
+            it.title == track.albumTitle && (it.artistName.isBlank() || it.artistName == track.artist)
+        } ?: albums.firstOrNull { it.title == track.albumTitle } ?: return
+        showNowPlaying = false
+        selectedPlaylist = null
+        selectedArtist = null
+        selectedAlbum = match
+        tab = Tab.Albums
+        scope.launch {
+            albumTracks = withContext(Dispatchers.IO) { client.getAlbumTracks(match.id) }
+        }
+    }
+
     fun openArtistPage(name: String) {
         showNowPlaying = false
         selectedAlbum = null
@@ -1528,6 +1542,8 @@ private fun EnfiladeApp() {
                             onToggleFavorite = { toggleFavorite(it) },
                             onSelect = { idx -> playFromList(searchResults, idx) },
                             onAddToPlaylist = { pendingPlaylistTrack = it },
+                            onOpenArtist = { openArtistPage(it) },
+                            onOpenAlbum = { openAlbumByTrack(it) },
                         )
                     }
                 }
@@ -1718,6 +1734,8 @@ private fun TrackList(
     favoriteTrackIds: Set<String> = emptySet(),
     onToggleFavorite: ((TrackDto) -> Unit)? = null,
     onAddToPlaylist: ((TrackDto) -> Unit)? = null,
+    onOpenArtist: ((String) -> Unit)? = null,
+    onOpenAlbum: ((TrackDto) -> Unit)? = null,
 ) {
     LazyColumn {
         itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
@@ -1739,13 +1757,39 @@ private fun TrackList(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        "${track.artist}${if (track.codec.isNotEmpty()) " · ${track.codec.uppercase()}" else ""}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            track.artist,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (onOpenArtist != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = if (onOpenArtist != null) Modifier.clickable { onOpenArtist(track.artist) } else Modifier,
+                        )
+                        if (track.albumTitle.isNotEmpty() && onOpenAlbum != null) {
+                            Text(
+                                " · ",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                track.albumTitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false).clickable { onOpenAlbum(track) },
+                            )
+                        }
+                        if (track.codec.isNotEmpty()) {
+                            Text(
+                                " · ${track.codec.uppercase()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
