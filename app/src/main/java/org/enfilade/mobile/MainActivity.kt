@@ -1,9 +1,11 @@
 package org.enfilade.mobile
 
 import android.content.ComponentName
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.util.LruCache
+import androidx.core.content.FileProvider
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -106,6 +108,8 @@ import org.enfilade.mobile.playback.PendingPlaybackEvent
 import org.enfilade.mobile.player.QueueEngine
 import org.enfilade.mobile.player.QueueItem
 import org.enfilade.mobile.player.RepeatMode
+import org.enfilade.mobile.update.AppRelease
+import org.enfilade.mobile.update.UpdateChecker
 
 private val EnfiladeDarkColors = darkColorScheme(
     primary = Color(0xFF6AA6FF),
@@ -281,6 +285,10 @@ private fun EnfiladeApp() {
     var pendingDeletePlaylist by remember { mutableStateOf<PlaylistDto?>(null) }
     var pendingAlbumMenu by remember { mutableStateOf<AlbumDto?>(null) }
     var pendingUploadAlbumId by remember { mutableStateOf<String?>(null) }
+    var availableUpdate by remember { mutableStateOf<AppRelease?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var downloadingUpdate by remember { mutableStateOf(false) }
+    var updateError by remember { mutableStateOf<String?>(null) }
     var showNowPlaying by remember { mutableStateOf(false) }
     var playSource by remember { mutableStateOf<PlaySource?>(null) }
     var repeatMode by remember { mutableStateOf(RepeatMode.Off) }
@@ -594,6 +602,14 @@ private fun EnfiladeApp() {
                     client.recordPlaybackEvent(ev.trackId, ev.playedMs, ev.positionMs, ev.completed, ev.startedAt)
                 }.isSuccess
             }
+        }
+        // Check GitHub Releases in the background for a newer sideloadable APK.
+        launch(Dispatchers.IO) {
+            val currentVer = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.0"
+            }.getOrDefault("0.1.0")
+            val newer = UpdateChecker.checkLatestRelease(currentVer)
+            if (newer != null) availableUpdate = newer
         }
         while (true) {
             delay(30_000L)
@@ -1033,6 +1049,26 @@ private fun EnfiladeApp() {
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
+                            availableUpdate?.let { upd ->
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            updateError = null
+                                            showUpdateDialog = true
+                                        },
+                                ) {
+                                    Text(
+                                        "Update available: ${upd.tagName} — Tap to install",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(8.dp))
+                            }
                             if (isLoadingLibrary && tracks.isEmpty()) {
                                 Text(
                                     "Loading library...",
@@ -1119,6 +1155,26 @@ private fun EnfiladeApp() {
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
+                            availableUpdate?.let { upd ->
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            updateError = null
+                                            showUpdateDialog = true
+                                        },
+                                ) {
+                                    Text(
+                                        "Update available: ${upd.tagName} — Tap to install",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(8.dp))
+                            }
                             if (isLoadingLibrary && tracks.isEmpty()) {
                                 Text(
                                     "Loading library...",
@@ -1252,6 +1308,26 @@ private fun EnfiladeApp() {
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
+                            availableUpdate?.let { upd ->
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            updateError = null
+                                            showUpdateDialog = true
+                                        },
+                                ) {
+                                    Text(
+                                        "Update available: ${upd.tagName} — Tap to install",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(8.dp))
+                            }
                             if (isLoadingLibrary && tracks.isEmpty()) {
                                 Text(
                                     "Loading library...",
@@ -1452,6 +1528,26 @@ private fun EnfiladeApp() {
                                 }) { Text("Create") }
                             }
                             Spacer(Modifier.height(10.dp))
+                            availableUpdate?.let { upd ->
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            updateError = null
+                                            showUpdateDialog = true
+                                        },
+                                ) {
+                                    Text(
+                                        "Update available: ${upd.tagName} — Tap to install",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                                Spacer(Modifier.height(8.dp))
+                            }
                             if (isLoadingLibrary && tracks.isEmpty()) {
                                 Text(
                                     "Loading library...",
@@ -1742,6 +1838,68 @@ private fun EnfiladeApp() {
             },
             confirmButton = {
                 TextButton(onClick = { pendingAlbumMenu = null }) { Text("Close") }
+            },
+        )
+    }
+
+    val upd = availableUpdate
+    if (showUpdateDialog && upd != null) {
+        AlertDialog(
+            onDismissRequest = { if (!downloadingUpdate) showUpdateDialog = false },
+            title = { Text("Update ${upd.tagName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (upd.notes.isNotBlank()) {
+                        Text(upd.notes.take(400), style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        Text("A newer version of enfilade is available.", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (downloadingUpdate) {
+                        Text("Downloading APK...", color = MaterialTheme.colorScheme.primary)
+                    }
+                    updateError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !downloadingUpdate,
+                    onClick = {
+                        downloadingUpdate = true
+                        updateError = null
+                        scope.launch {
+                            val apkFile = java.io.File(context.cacheDir, "updates/enfilade-${upd.version}.apk")
+                            val ok = withContext(Dispatchers.IO) {
+                                UpdateChecker.downloadApk(upd.apkUrl, apkFile)
+                            }
+                            downloadingUpdate = false
+                            if (!ok) {
+                                updateError = "Download failed. Try again later."
+                                return@launch
+                            }
+                            val uri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                apkFile,
+                            )
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            runCatching { context.startActivity(intent) }
+                                .onSuccess { showUpdateDialog = false }
+                                .onFailure { updateError = "Could not launch installer: ${it.message}" }
+                        }
+                    },
+                ) {
+                    Text(if (downloadingUpdate) "Downloading..." else "Download & Install")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !downloadingUpdate, onClick = { showUpdateDialog = false }) {
+                    Text("Later")
+                }
             },
         )
     }
