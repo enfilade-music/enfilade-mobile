@@ -183,10 +183,49 @@ class EnfiladeClient(
         return requestBytes("/api/v1/artwork/${URLEncoder.encode(artworkId, "UTF-8")}")
     }
 
+    fun getMeRole(): String? {
+        val resp = request("GET", "/api/v1/users/me") ?: return null
+        return runCatching { JSONObject(resp).optString("role").ifBlank { null } }.getOrNull()
+    }
+
     fun fetchAlbumArtwork(albumId: String): String? {
         if (albumId.isEmpty()) return null
         val resp = request("POST", "/api/v1/albums/${URLEncoder.encode(albumId, "UTF-8")}/fetch-artwork", "{}") ?: return null
         return runCatching { JSONObject(resp).optString("artwork_id").ifBlank { null } }.getOrNull()
+    }
+
+    fun uploadAlbumArtwork(albumId: String, bytes: ByteArray, contentType: String = "image/jpeg", retried: Boolean = false): String? {
+        if (albumId.isEmpty() || bytes.isEmpty()) return null
+        val usedToken = accessToken
+        val url = URL(baseUrl.trimEnd('/') + "/api/v1/albums/${URLEncoder.encode(albumId, "UTF-8")}/artwork")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 10_000
+            readTimeout = 30_000
+            doOutput = true
+            setRequestProperty("Content-Type", contentType)
+            if (usedToken.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer $usedToken")
+            }
+        }
+        return try {
+            conn.outputStream.use { it.write(bytes) }
+            val code = conn.responseCode
+            if (code == 401 && !retried && tryRefresh(usedToken)) {
+                return uploadAlbumArtwork(albumId, bytes, contentType, retried = true)
+            }
+            if (code !in 200..299) {
+                lastError = "HTTP $code"
+                return null
+            }
+            val resp = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            runCatching { JSONObject(resp).optString("artwork_id").ifBlank { null } }.getOrNull()
+        } catch (e: Exception) {
+            lastError = "${e.javaClass.simpleName}: ${e.message}"
+            null
+        } finally {
+            conn.disconnect()
+        }
     }
 
     fun downloadTrackBytes(trackId: String): ByteArray? {

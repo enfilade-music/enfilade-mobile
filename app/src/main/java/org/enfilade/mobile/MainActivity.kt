@@ -6,7 +6,9 @@ import android.os.Bundle
 import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -243,6 +245,7 @@ private fun EnfiladeApp() {
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var authed by remember { mutableStateOf(false) }
+    var isAdmin by remember { mutableStateOf(false) }
     var isLoadingLibrary by remember { mutableStateOf(false) }
     var offlineMode by remember { mutableStateOf(prefs.getBoolean("offline_mode", false)) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -266,6 +269,7 @@ private fun EnfiladeApp() {
     var pendingPlaylistTrack by remember { mutableStateOf<TrackDto?>(null) }
     var pendingDeletePlaylist by remember { mutableStateOf<PlaylistDto?>(null) }
     var pendingAlbumMenu by remember { mutableStateOf<AlbumDto?>(null) }
+    var pendingUploadAlbumId by remember { mutableStateOf<String?>(null) }
     var showNowPlaying by remember { mutableStateOf(false) }
     var playSource by remember { mutableStateOf<PlaySource?>(null) }
     var repeatMode by remember { mutableStateOf(RepeatMode.Off) }
@@ -524,9 +528,12 @@ private fun EnfiladeApp() {
             val (loadedAlbums, loadedTracks) = coroutineScope {
                 val albumsJob = async(Dispatchers.IO) { client.listAllAlbums() }
                 val tracksJob = async(Dispatchers.IO) { client.listAllTracks() }
+                val roleJob = async(Dispatchers.IO) { client.getMeRole() }
                 val playlistsJob = async { runCatching { loadPlaylistsAndFavorites() } }
                 val a = albumsJob.await()
                 val t = tracksJob.await()
+                val role = roleJob.await()
+                if (role != null) isAdmin = role == "admin"
                 playlistsJob.await()
                 a to t
             }
@@ -542,6 +549,20 @@ private fun EnfiladeApp() {
             }
         } finally {
             isLoadingLibrary = false
+        }
+    }
+
+    val coverPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val albumId = pendingUploadAlbumId
+        pendingUploadAlbumId = null
+        if (uri == null || albumId == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val uploaded = withContext(Dispatchers.IO) {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext null
+                val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                client.uploadAlbumArtwork(albumId, bytes, mime)
+            }
+            if (uploaded != null) runCatching { refreshLibrary() }
         }
     }
 
@@ -1658,7 +1679,7 @@ private fun EnfiladeApp() {
                             }
                         },
                     ) { Text("Shuffle Album") }
-                    if (menuAlbum.artworkId.isEmpty()) {
+                    if (isAdmin && menuAlbum.artworkId.isEmpty()) {
                         TextButton(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
@@ -1669,6 +1690,16 @@ private fun EnfiladeApp() {
                                 }
                             },
                         ) { Text("Fetch Cover Art") }
+                    }
+                    if (isAdmin) {
+                        TextButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                pendingUploadAlbumId = menuAlbum.id
+                                pendingAlbumMenu = null
+                                coverPickerLauncher.launch("image/*")
+                            },
+                        ) { Text("Upload Cover Art") }
                     }
                 }
             },
