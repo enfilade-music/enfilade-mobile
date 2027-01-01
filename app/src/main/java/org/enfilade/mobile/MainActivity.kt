@@ -244,7 +244,11 @@ private fun EnfiladeApp() {
     var username by remember { mutableStateOf(prefs.getString("username", "admin") ?: "admin") }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
-    var authed by remember { mutableStateOf(false) }
+    val hasSavedTokens = remember(prefs) {
+        prefs.getString("access_token", "").orEmpty().isNotEmpty() ||
+            prefs.getString("refresh_token", "").orEmpty().isNotEmpty()
+    }
+    var authed by remember { mutableStateOf(hasSavedTokens) }
     var isAdmin by remember { mutableStateOf(false) }
     var isLoadingLibrary by remember { mutableStateOf(false) }
     var offlineMode by remember { mutableStateOf(prefs.getBoolean("offline_mode", false)) }
@@ -989,7 +993,7 @@ private fun EnfiladeApp() {
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    "Artists (${artistsSummary.size})",
+                                    if (isLoadingLibrary && visibleTracks.isEmpty()) "Artists" else "Artists (${artistsSummary.size})",
                                     style = MaterialTheme.typography.headlineSmall,
                                     fontWeight = FontWeight.Bold,
                                 )
