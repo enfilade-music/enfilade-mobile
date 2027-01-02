@@ -635,14 +635,6 @@ private fun EnfiladeApp() {
                 }.isSuccess
             }
         }
-        // Check GitHub Releases in the background for a newer sideloadable APK.
-        launch(Dispatchers.IO) {
-            val currentVer = runCatching {
-                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.0"
-            }.getOrDefault("0.1.0")
-            val newer = UpdateChecker.checkLatestRelease(currentVer)
-            if (newer != null) availableUpdate = newer
-        }
         while (true) {
             delay(30_000L)
             runCatching { refreshLibrary() }
@@ -650,6 +642,14 @@ private fun EnfiladeApp() {
     }
 
     LaunchedEffect(Unit) {
+        // Check GitHub Releases once on app startup for a newer sideloadable APK.
+        launch(Dispatchers.IO) {
+            val currentVer = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.0"
+            }.getOrDefault("0.1.0")
+            val newer = UpdateChecker.checkLatestRelease(currentVer)
+            if (newer != null) availableUpdate = newer
+        }
         val savedAccess = prefs.getString("access_token", "").orEmpty()
         val savedRefresh = prefs.getString("refresh_token", "").orEmpty()
         if (savedAccess.isNotEmpty() || savedRefresh.isNotEmpty()) {
