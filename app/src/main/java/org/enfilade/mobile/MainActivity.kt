@@ -1061,7 +1061,7 @@ private fun EnfiladeApp() {
                             if (albumTracks.isNotEmpty()) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(onClick = { playFromList(albumTracks, 0, PlaySource.Album(album, artistName)) }) { Text("Play Album") }
-                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album, artistName)) }) { Text("Shuffle") }
+                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album, artistName)) }) { Text("⇄") }
                                     val allCached = albumTracks.all { downloadedIds.contains(it.id) }
                                     if (!offlineMode && !allCached) {
                                         TextButton(onClick = { downloadTracksBatch(albumTracks) }) { Text("↓ Save") }
@@ -1134,7 +1134,7 @@ private fun EnfiladeApp() {
                                     }
                                     if (visibleTracks.isNotEmpty()) {
                                         Button(onClick = { playFromList(visibleTracks.shuffled(), 0) }) {
-                                            Text("Shuffle")
+                                            Text("⇄")
                                         }
                                     }
                                 }
@@ -1240,7 +1240,7 @@ private fun EnfiladeApp() {
                                             Text("Play")
                                         }
                                         TextButton(onClick = { playFromList(artistTracks.shuffled(), 0, PlaySource.Artist(artistName)) }) {
-                                            Text("Shuffle")
+                                            Text("⇄")
                                         }
                                     }
                                 }
@@ -1393,7 +1393,7 @@ private fun EnfiladeApp() {
                                     }
                                     if (tracks.isNotEmpty()) {
                                         Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
-                                            Text("Shuffle")
+                                            Text("⇄")
                                         }
                                     }
                                 }
@@ -1595,7 +1595,7 @@ private fun EnfiladeApp() {
                                     }
                                     if (visibleTracks.isNotEmpty()) {
                                         Button(onClick = { playFromList(visibleTracks.shuffled(), 0) }) {
-                                            Text("Shuffle")
+                                            Text("⇄")
                                         }
                                     }
                                 }
@@ -1804,7 +1804,7 @@ private fun EnfiladeApp() {
                                 if (plTracks.isNotEmpty()) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Button(onClick = { playFromList(plTracks, 0, PlaySource.Playlist(pl)) }) { Text("Play") }
-                                        TextButton(onClick = { playFromList(plTracks.shuffled(), 0, PlaySource.Playlist(pl)) }) { Text("Shuffle") }
+                                        TextButton(onClick = { playFromList(plTracks.shuffled(), 0, PlaySource.Playlist(pl)) }) { Text("⇄") }
                                     }
                                 }
                             }
