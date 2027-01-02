@@ -135,6 +135,7 @@ private enum class Tab(val label: String) {
     Tracks("Tracks"),
     Playlists("Playlists"),
     Search("Search"),
+    Profile("Profile"),
 }
 
 private fun scrobbleThresholdMs(durationMs: Long): Long {
@@ -290,6 +291,7 @@ private fun EnfiladeApp() {
     var showLastFmDialog by remember { mutableStateOf(false) }
     var listenBrainzEnabled by remember { mutableStateOf(false) }
     var showListenBrainzDialog by remember { mutableStateOf(false) }
+    var meProfile by remember { mutableStateOf<org.enfilade.mobile.api.UserProfileDto?>(null) }
     var lbStatus by remember { mutableStateOf<org.enfilade.mobile.api.ListenBrainzStatusDto?>(null) }
     var lbUsernameInput by remember { mutableStateOf("") }
     var lbTokenInput by remember { mutableStateOf("") }
@@ -573,6 +575,7 @@ private fun EnfiladeApp() {
                 val albumsJob = async(Dispatchers.IO) { client.listAllAlbums() }
                 val tracksJob = async(Dispatchers.IO) { client.listAllTracks() }
                 val roleJob = async(Dispatchers.IO) { client.getMeRole() }
+                val meJob = async(Dispatchers.IO) { client.getMe() }
                 val lastFmJob = async(Dispatchers.IO) { runCatching { client.isLastFmEnabled() }.getOrDefault(false) }
                 val featuresJob = async(Dispatchers.IO) { runCatching { client.getServerFeatures() }.getOrDefault(emptySet()) }
                 val playlistsJob = async { runCatching { loadPlaylistsAndFavorites() } }
@@ -580,6 +583,7 @@ private fun EnfiladeApp() {
                 val t = tracksJob.await()
                 val role = roleJob.await()
                 if (role != null) isAdmin = role == "admin"
+                meProfile = meJob.await()
                 lastFmEnabled = lastFmJob.await()
                 listenBrainzEnabled = featuresJob.await().contains("listenbrainz")
                 playlistsJob.await()
@@ -980,6 +984,7 @@ private fun EnfiladeApp() {
                                     Tab.Tracks -> "♪"
                                     Tab.Playlists -> "≡"
                                     Tab.Search -> "⌕"
+                                    Tab.Profile -> "●"
                                 }
                                 Text(glyph)
                             },
@@ -1809,6 +1814,113 @@ private fun EnfiladeApp() {
                             onOpenArtist = { openArtistPage(it) },
                             onOpenAlbum = { openAlbumByTrack(it) },
                         )
+                    }
+                }
+
+                Tab.Profile -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("Account", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    meProfile?.username?.ifBlank { username } ?: username.ifBlank { "User" },
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    "${meProfile?.role ?: if (isAdmin) "admin" else "member"} · ${client.baseUrl}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Library", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${artistsSummary.size} artists · ${albums.size} albums · ${tracks.size} tracks · ${playlists.size} playlists · ${downloadedIds.size} offline",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = {
+                                        val next = !offlineMode
+                                        offlineMode = next
+                                        prefs.edit().putBoolean("offline_mode", next).apply()
+                                    }) {
+                                        Text(if (offlineMode) "Switch to Online" else "Switch to Offline")
+                                    }
+                                    if (!offlineMode) {
+                                        TextButton(onClick = { scope.launch { runCatching { refreshLibrary() } } }) {
+                                            Text("Refresh")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (listenBrainzEnabled || lastFmEnabled) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Scrobbling", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (listenBrainzEnabled) {
+                                            Button(onClick = {
+                                                showListenBrainzDialog = true
+                                                lbMessage = null
+                                                scope.launch {
+                                                    runCatching { withContext(Dispatchers.IO) { client.getListenBrainzStatus() } }
+                                                        .onSuccess { lbStatus = it }
+                                                        .onFailure { lbMessage = it.message ?: "Failed to load status" }
+                                                }
+                                            }) { Text("ListenBrainz") }
+                                        }
+                                        if (lastFmEnabled) {
+                                            Button(onClick = {
+                                                showLastFmDialog = true
+                                                lastFmMessage = null
+                                                scope.launch {
+                                                    runCatching { withContext(Dispatchers.IO) { client.getLastFmStatus() } }
+                                                        .onSuccess { lastFmStatus = it }
+                                                        .onFailure { lastFmMessage = it.message ?: "Failed to load status" }
+                                                }
+                                            }) { Text("Last.fm") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Button(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                prefs.edit()
+                                    .remove("access_token")
+                                    .remove("refresh_token")
+                                    .apply()
+                                controller?.stop()
+                                authed = false
+                                tab = Tab.Artists
+                            },
+                        ) {
+                            Text("Sign out")
+                        }
                     }
                 }
             }

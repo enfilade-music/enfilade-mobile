@@ -52,6 +52,12 @@ data class ListenBrainzStatusDto(
     val username: String = "",
 )
 
+data class UserProfileDto(
+    val id: String,
+    val username: String,
+    val role: String,
+)
+
 data class ScrobbleFlushResultDto(
     val submitted: Int,
     val accepted: Int,
@@ -211,6 +217,18 @@ class EnfiladeClient(
     fun getMeRole(): String? {
         val resp = request("GET", "/api/v1/users/me") ?: return null
         return runCatching { JSONObject(resp).optString("role").ifBlank { null } }.getOrNull()
+    }
+
+    fun getMe(): UserProfileDto? {
+        val resp = request("GET", "/api/v1/users/me") ?: return null
+        return runCatching {
+            val o = JSONObject(resp)
+            UserProfileDto(
+                id = o.optString("id", ""),
+                username = o.optString("username", ""),
+                role = o.optString("role", "member"),
+            )
+        }.getOrNull()
     }
 
     fun fetchAlbumArtwork(albumId: String): String? {
