@@ -68,9 +68,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import kotlin.math.roundToInt
+import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -1061,7 +1067,7 @@ private fun EnfiladeApp() {
                             if (albumTracks.isNotEmpty()) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(onClick = { playFromList(albumTracks, 0, PlaySource.Album(album, artistName)) }) { Text("Play Album") }
-                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album, artistName)) }) { Text("⇄") }
+                                    TextButton(onClick = { playFromList(albumTracks.shuffled(), 0, PlaySource.Album(album, artistName)) }) { ShuffleIcon() }
                                     val allCached = albumTracks.all { downloadedIds.contains(it.id) }
                                     if (!offlineMode && !allCached) {
                                         TextButton(onClick = { downloadTracksBatch(albumTracks) }) { Text("↓ Save") }
@@ -1134,7 +1140,7 @@ private fun EnfiladeApp() {
                                     }
                                     if (visibleTracks.isNotEmpty()) {
                                         Button(onClick = { playFromList(visibleTracks.shuffled(), 0) }) {
-                                            Text("⇄")
+                                            ShuffleIcon()
                                         }
                                     }
                                 }
@@ -1240,7 +1246,7 @@ private fun EnfiladeApp() {
                                             Text("Play")
                                         }
                                         TextButton(onClick = { playFromList(artistTracks.shuffled(), 0, PlaySource.Artist(artistName)) }) {
-                                            Text("⇄")
+                                            ShuffleIcon()
                                         }
                                     }
                                 }
@@ -1393,7 +1399,7 @@ private fun EnfiladeApp() {
                                     }
                                     if (tracks.isNotEmpty()) {
                                         Button(onClick = { playFromList(tracks.shuffled(), 0) }) {
-                                            Text("⇄")
+                                            ShuffleIcon()
                                         }
                                     }
                                 }
@@ -1595,7 +1601,7 @@ private fun EnfiladeApp() {
                                     }
                                     if (visibleTracks.isNotEmpty()) {
                                         Button(onClick = { playFromList(visibleTracks.shuffled(), 0) }) {
-                                            Text("⇄")
+                                            ShuffleIcon()
                                         }
                                     }
                                 }
@@ -1804,7 +1810,7 @@ private fun EnfiladeApp() {
                                 if (plTracks.isNotEmpty()) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Button(onClick = { playFromList(plTracks, 0, PlaySource.Playlist(pl)) }) { Text("Play") }
-                                        TextButton(onClick = { playFromList(plTracks.shuffled(), 0, PlaySource.Playlist(pl)) }) { Text("⇄") }
+                                        TextButton(onClick = { playFromList(plTracks.shuffled(), 0, PlaySource.Playlist(pl)) }) { ShuffleIcon() }
                                     }
                                 }
                             }
@@ -2800,5 +2806,41 @@ private fun NowPlayingScreen(
                 Spacer(Modifier.height(12.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun ShuffleIcon(size: Dp = 18.dp, tint: Color = LocalContentColor.current) {
+    Canvas(modifier = Modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val stroke = Stroke(width = w * 0.11f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        val p1 = Path().apply {
+            moveTo(w * 0.12f, h * 0.28f)
+            lineTo(w * 0.30f, h * 0.28f)
+            lineTo(w * 0.68f, h * 0.72f)
+            lineTo(w * 0.88f, h * 0.72f)
+        }
+        val p2 = Path().apply {
+            moveTo(w * 0.12f, h * 0.72f)
+            lineTo(w * 0.30f, h * 0.72f)
+            lineTo(w * 0.68f, h * 0.28f)
+            lineTo(w * 0.88f, h * 0.28f)
+        }
+        val a1 = Path().apply {
+            moveTo(w * 0.76f, h * 0.15f)
+            lineTo(w * 0.89f, h * 0.28f)
+            lineTo(w * 0.76f, h * 0.41f)
+        }
+        val a2 = Path().apply {
+            moveTo(w * 0.76f, h * 0.59f)
+            lineTo(w * 0.89f, h * 0.72f)
+            lineTo(w * 0.76f, h * 0.85f)
+        }
+        drawPath(p1, color = tint, style = stroke)
+        drawPath(p2, color = tint, style = stroke)
+        drawPath(a1, color = tint, style = stroke)
+        drawPath(a2, color = tint, style = stroke)
     }
 }
