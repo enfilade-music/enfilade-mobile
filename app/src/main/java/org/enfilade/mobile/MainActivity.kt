@@ -291,6 +291,7 @@ private fun EnfiladeApp() {
     var showLastFmDialog by remember { mutableStateOf(false) }
     var listenBrainzEnabled by remember { mutableStateOf(false) }
     var showListenBrainzDialog by remember { mutableStateOf(false) }
+    var previousTab by remember { mutableStateOf(Tab.Artists) }
     var meProfile by remember { mutableStateOf<org.enfilade.mobile.api.UserProfileDto?>(null) }
     var lbStatus by remember { mutableStateOf<org.enfilade.mobile.api.ListenBrainzStatusDto?>(null) }
     var lbUsernameInput by remember { mutableStateOf("") }
@@ -963,7 +964,7 @@ private fun EnfiladeApp() {
                     )
                 }
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                    Tab.entries.forEach { t ->
+                    Tab.entries.filter { it != Tab.Profile }.forEach { t ->
                         NavigationBarItem(
                             selected = tab == t,
                             onClick = {
@@ -996,7 +997,45 @@ private fun EnfiladeApp() {
         },
     ) { padding ->
         Box(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
-            when (tab) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (tab == Tab.Profile) {
+                        TextButton(onClick = { tab = previousTab }) {
+                            Text("← Back")
+                        }
+                    } else {
+                        val initial = (meProfile?.username?.ifBlank { username } ?: username)
+                            .trim()
+                            .firstOrNull()
+                            ?.uppercaseChar()
+                            ?.toString()
+                            ?: "U"
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clickable {
+                                    previousTab = tab
+                                    tab = Tab.Profile
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    initial,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (tab) {
                 Tab.Artists -> {
                     val artistName = selectedArtist
                     val album = selectedAlbum
@@ -1921,6 +1960,8 @@ private fun EnfiladeApp() {
                         ) {
                             Text("Sign out")
                         }
+                    }
+                }
                     }
                 }
             }
