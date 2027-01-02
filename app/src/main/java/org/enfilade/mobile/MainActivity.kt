@@ -306,6 +306,7 @@ private fun EnfiladeApp() {
     var lbMessage by remember { mutableStateOf<String?>(null) }
     var recentHistory by remember { mutableStateOf<List<org.enfilade.mobile.api.SmartPlaylistEntryDto>>(emptyList()) }
     var mostPlayed by remember { mutableStateOf<List<org.enfilade.mobile.api.SmartPlaylistEntryDto>>(emptyList()) }
+    var neverPlayed by remember { mutableStateOf<List<org.enfilade.mobile.api.SmartPlaylistEntryDto>>(emptyList()) }
     var loadingHistory by remember { mutableStateOf(false) }
     var lastFmEnabled by remember { mutableStateOf(false) }
     var lastFmStatus by remember { mutableStateOf<org.enfilade.mobile.api.LastFmStatusDto?>(null) }
@@ -1746,11 +1747,16 @@ private fun EnfiladeApp() {
                                             onClick = {
                                                 loadingHistory = true
                                                 scope.launch {
-                                                    val (rec, top) = withContext(Dispatchers.IO) {
-                                                        client.getRecentlyPlayed(20) to client.getMostPlayed(20)
+                                                    val (rec, top, never) = withContext(Dispatchers.IO) {
+                                                        Triple(
+                                                            client.getRecentlyPlayed(20),
+                                                            client.getMostPlayed(20),
+                                                            client.getNeverPlayed(20),
+                                                        )
                                                     }
                                                     recentHistory = rec
                                                     mostPlayed = top
+                                                    neverPlayed = never
                                                     loadingHistory = false
                                                 }
                                             },
@@ -1785,6 +1791,27 @@ private fun EnfiladeApp() {
                                         ) {
                                             Text(entry.title, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Text("${entry.playCount}×", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+                                if (neverPlayed.isNotEmpty()) {
+                                    item(key = "never-title") {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text("Never Played", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    itemsIndexed(neverPlayed, key = { _, e -> "n-${e.trackId}" }) { _, entry ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    val idx = tracks.indexOfFirst { it.id == entry.trackId }
+                                                    if (idx >= 0) playFromList(tracks, idx)
+                                                }
+                                                .padding(vertical = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(entry.title, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("Play", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                                         }
                                     }
                                 }

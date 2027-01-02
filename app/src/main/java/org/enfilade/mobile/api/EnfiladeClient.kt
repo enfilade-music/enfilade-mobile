@@ -349,6 +349,18 @@ class EnfiladeClient(
     fun getMostPlayed(limit: Int = 20): List<SmartPlaylistEntryDto> =
         fetchSmartList("/api/v1/playlists/smart/most-played?limit=$limit")
 
+    fun getNeverPlayed(limit: Int = 20): List<SmartPlaylistEntryDto> =
+        fetchSmartList("/api/v1/playlists/smart/never-played?limit=$limit")
+
+    fun getTracksByYear(fromYear: Int = 0, toYear: Int = 0, limit: Int = 50): List<SmartPlaylistEntryDto> {
+        val params = buildList {
+            add("limit=$limit")
+            if (fromYear > 0) add("from=$fromYear")
+            if (toYear > 0) add("to=$toYear")
+        }.joinToString("&")
+        return fetchSmartList("/api/v1/playlists/smart/by-year?$params")
+    }
+
     private fun fetchSmartList(path: String): List<SmartPlaylistEntryDto> {
         val resp = request("GET", path) ?: return emptyList()
         val items = JSONObject(resp).optJSONArray("items") ?: return emptyList()
