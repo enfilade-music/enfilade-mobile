@@ -288,6 +288,7 @@ private fun EnfiladeApp() {
     var availableUpdate by remember { mutableStateOf<AppRelease?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showLastFmDialog by remember { mutableStateOf(false) }
+    var lastFmEnabled by remember { mutableStateOf(false) }
     var lastFmStatus by remember { mutableStateOf<org.enfilade.mobile.api.LastFmStatusDto?>(null) }
     var lastFmUsernameInput by remember { mutableStateOf("") }
     var lastFmSessionKeyInput by remember { mutableStateOf("") }
@@ -562,11 +563,13 @@ private fun EnfiladeApp() {
                 val albumsJob = async(Dispatchers.IO) { client.listAllAlbums() }
                 val tracksJob = async(Dispatchers.IO) { client.listAllTracks() }
                 val roleJob = async(Dispatchers.IO) { client.getMeRole() }
+                val lastFmJob = async(Dispatchers.IO) { runCatching { client.isLastFmEnabled() }.getOrDefault(false) }
                 val playlistsJob = async { runCatching { loadPlaylistsAndFavorites() } }
                 val a = albumsJob.await()
                 val t = tracksJob.await()
                 val role = roleJob.await()
                 if (role != null) isAdmin = role == "admin"
+                lastFmEnabled = lastFmJob.await()
                 playlistsJob.await()
                 a to t
             }
@@ -1035,16 +1038,18 @@ private fun EnfiladeApp() {
                                     fontWeight = FontWeight.Bold,
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    TextButton(onClick = {
-                                        showLastFmDialog = true
-                                        lastFmMessage = null
-                                        scope.launch {
-                                            runCatching { withContext(Dispatchers.IO) { client.getLastFmStatus() } }
-                                                .onSuccess { lastFmStatus = it }
-                                                .onFailure { lastFmMessage = it.message ?: "Failed to load status" }
+                                    if (lastFmEnabled) {
+                                        TextButton(onClick = {
+                                            showLastFmDialog = true
+                                            lastFmMessage = null
+                                            scope.launch {
+                                                runCatching { withContext(Dispatchers.IO) { client.getLastFmStatus() } }
+                                                    .onSuccess { lastFmStatus = it }
+                                                    .onFailure { lastFmMessage = it.message ?: "Failed to load status" }
+                                            }
+                                        }) {
+                                            Text("Last.fm")
                                         }
-                                    }) {
-                                        Text("Last.fm")
                                     }
                                     TextButton(onClick = {
                                         val next = !offlineMode
@@ -1481,16 +1486,18 @@ private fun EnfiladeApp() {
                                     Text("Sort: ${trackSort.label}")
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    TextButton(onClick = {
-                                        showLastFmDialog = true
-                                        lastFmMessage = null
-                                        scope.launch {
-                                            runCatching { withContext(Dispatchers.IO) { client.getLastFmStatus() } }
-                                                .onSuccess { lastFmStatus = it }
-                                                .onFailure { lastFmMessage = it.message ?: "Failed to load status" }
+                                    if (lastFmEnabled) {
+                                        TextButton(onClick = {
+                                            showLastFmDialog = true
+                                            lastFmMessage = null
+                                            scope.launch {
+                                                runCatching { withContext(Dispatchers.IO) { client.getLastFmStatus() } }
+                                                    .onSuccess { lastFmStatus = it }
+                                                    .onFailure { lastFmMessage = it.message ?: "Failed to load status" }
+                                            }
+                                        }) {
+                                            Text("Last.fm")
                                         }
-                                    }) {
-                                        Text("Last.fm")
                                     }
                                     TextButton(onClick = {
                                         val next = !offlineMode

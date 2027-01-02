@@ -318,6 +318,13 @@ class EnfiladeClient(
         )
     }
 
+    fun isLastFmEnabled(): Boolean {
+        val resp = request("GET", "/api/v1/server/info") ?: return false
+        return runCatching {
+            JSONObject(resp).optJSONObject("features")?.optBoolean("lastfm", false) ?: false
+        }.getOrDefault(false)
+    }
+
     fun setLastFmAccount(sessionKey: String, username: String = ""): LastFmStatusDto? {
         val body = JSONObject()
             .put("session_key", sessionKey)
