@@ -32,6 +32,13 @@ data class PlaylistDto(
     val id: String,
     val name: String,
     val itemCount: Int,
+    val visibility: String = "private",
+)
+
+data class SmartPlaylistEntryDto(
+    val trackId: String,
+    val title: String,
+    val playCount: Int,
 )
 
 data class LastFmStatusDto(
@@ -258,6 +265,7 @@ class EnfiladeClient(
                         id = o.getString("id"),
                         name = o.getString("name"),
                         itemCount = o.optInt("item_count", 0),
+                        visibility = o.optString("visibility", "private"),
                     ),
                 )
             }
@@ -294,6 +302,45 @@ class EnfiladeClient(
 
     fun deletePlaylist(id: String) {
         request("DELETE", "/api/v1/playlists/${URLEncoder.encode(id, "UTF-8")}")
+    }
+
+    fun updatePlaylistVisibility(id: String, name: String, visibility: String): PlaylistDto? {
+        val body = JSONObject()
+            .put("name", name)
+            .put("description", "")
+            .put("visibility", visibility)
+            .toString()
+        val resp = request("PATCH", "/api/v1/playlists/${URLEncoder.encode(id, "UTF-8")}", body) ?: return null
+        val o = JSONObject(resp)
+        return PlaylistDto(
+            id = o.optString("id", id),
+            name = o.optString("name", name),
+            itemCount = o.optInt("item_count", 0),
+            visibility = o.optString("visibility", visibility),
+        )
+    }
+
+    fun getRecentlyPlayed(limit: Int = 20): List<SmartPlaylistEntryDto> =
+        fetchSmartList("/api/v1/playlists/smart/recently-played?limit=$limit")
+
+    fun getMostPlayed(limit: Int = 20): List<SmartPlaylistEntryDto> =
+        fetchSmartList("/api/v1/playlists/smart/most-played?limit=$limit")
+
+    private fun fetchSmartList(path: String): List<SmartPlaylistEntryDto> {
+        val resp = request("GET", path) ?: return emptyList()
+        val items = JSONObject(resp).optJSONArray("items") ?: return emptyList()
+        return buildList(items.length()) {
+            for (i in 0 until items.length()) {
+                val o = items.getJSONObject(i)
+                add(
+                    SmartPlaylistEntryDto(
+                        trackId = o.getString("track_id"),
+                        title = o.optString("title", ""),
+                        playCount = o.optInt("play_count", 0),
+                    ),
+                )
+            }
+        }
     }
 
     fun recordPlaybackEvent(trackId: String, playedMs: Long, positionMs: Long, completed: Boolean, startedAt: String? = null) {

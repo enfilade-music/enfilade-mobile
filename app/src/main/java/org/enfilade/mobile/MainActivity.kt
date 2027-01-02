@@ -288,6 +288,9 @@ private fun EnfiladeApp() {
     var availableUpdate by remember { mutableStateOf<AppRelease?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showLastFmDialog by remember { mutableStateOf(false) }
+    var recentHistory by remember { mutableStateOf<List<org.enfilade.mobile.api.SmartPlaylistEntryDto>>(emptyList()) }
+    var mostPlayed by remember { mutableStateOf<List<org.enfilade.mobile.api.SmartPlaylistEntryDto>>(emptyList()) }
+    var loadingHistory by remember { mutableStateOf(false) }
     var lastFmEnabled by remember { mutableStateOf(false) }
     var lastFmStatus by remember { mutableStateOf<org.enfilade.mobile.api.LastFmStatusDto?>(null) }
     var lastFmUsernameInput by remember { mutableStateOf("") }
@@ -1613,16 +1616,90 @@ private fun EnfiladeApp() {
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(item.name, style = MaterialTheme.typography.titleMedium)
                                                 Text(
-                                                    "${item.itemCount} tracks",
+                                                    "${item.itemCount} tracks · ${item.visibility}",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
                                             }
-                                            if (!item.name.equals("Favorites", ignoreCase = true)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
                                                 TextButton(onClick = {
-                                                    pendingDeletePlaylist = item
-                                                }) { Text("Delete") }
+                                                    val nextVis = when (item.visibility) {
+                                                        "private" -> "shared"
+                                                        "shared" -> "public"
+                                                        else -> "private"
+                                                    }
+                                                    scope.launch {
+                                                        val updated = withContext(Dispatchers.IO) {
+                                                            client.updatePlaylistVisibility(item.id, item.name, nextVis)
+                                                        }
+                                                        if (updated != null) {
+                                                            playlists = playlists.map {
+                                                                if (it.id == item.id) it.copy(visibility = updated.visibility) else it
+                                                            }
+                                                        }
+                                                    }
+                                                }) { Text(item.visibility) }
+                                                if (!item.name.equals("Favorites", ignoreCase = true)) {
+                                                    TextButton(onClick = {
+                                                        pendingDeletePlaylist = item
+                                                    }) { Text("Delete") }
+                                                }
                                             }
+                                        }
+                                    }
+                                }
+                                item(key = "history-header") {
+                                    Spacer(Modifier.height(12.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text("Listening History", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                        TextButton(
+                                            enabled = !loadingHistory && !offlineMode,
+                                            onClick = {
+                                                loadingHistory = true
+                                                scope.launch {
+                                                    val (rec, top) = withContext(Dispatchers.IO) {
+                                                        client.getRecentlyPlayed(20) to client.getMostPlayed(20)
+                                                    }
+                                                    recentHistory = rec
+                                                    mostPlayed = top
+                                                    loadingHistory = false
+                                                }
+                                            },
+                                        ) {
+                                            Text(if (loadingHistory) "Loading..." else if (recentHistory.isEmpty() && mostPlayed.isEmpty()) "Load" else "Refresh")
+                                        }
+                                    }
+                                }
+                                if (recentHistory.isNotEmpty()) {
+                                    item(key = "recent-title") {
+                                        Text("Recently Played", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    itemsIndexed(recentHistory, key = { _, e -> "r-${e.trackId}" }) { _, entry ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(entry.title, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${entry.playCount}×", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+                                if (mostPlayed.isNotEmpty()) {
+                                    item(key = "most-title") {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text("Most Played", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    itemsIndexed(mostPlayed, key = { _, e -> "m-${e.trackId}" }) { _, entry ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(entry.title, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${entry.playCount}×", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
                                 }
