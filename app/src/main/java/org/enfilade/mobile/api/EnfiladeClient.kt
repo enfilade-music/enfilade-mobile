@@ -34,6 +34,19 @@ data class PlaylistDto(
     val itemCount: Int,
 )
 
+data class LastFmStatusDto(
+    val serverEnabled: Boolean,
+    val connected: Boolean,
+    val username: String = "",
+)
+
+data class ScrobbleFlushResultDto(
+    val submitted: Int,
+    val accepted: Int,
+    val ignored: Int,
+    val skipped: Int,
+)
+
 /**
  * Minimal /api/v1 client using JDK HttpURLConnection and org.json (zero extra dependencies).
  * Follows the enfilade-spec OpenAPI 3.1 contract.
@@ -293,6 +306,45 @@ class EnfiladeClient(
             obj.put("started_at", startedAt)
         }
         request("POST", "/api/v1/playback/events", obj.toString())
+    }
+
+    fun getLastFmStatus(): LastFmStatusDto? {
+        val resp = request("GET", "/api/v1/playback/lastfm") ?: return null
+        val o = JSONObject(resp)
+        return LastFmStatusDto(
+            serverEnabled = o.optBoolean("server_enabled", false),
+            connected = o.optBoolean("connected", false),
+            username = o.optString("username", ""),
+        )
+    }
+
+    fun setLastFmAccount(sessionKey: String, username: String = ""): LastFmStatusDto? {
+        val body = JSONObject()
+            .put("session_key", sessionKey)
+            .put("username", username)
+            .toString()
+        val resp = request("PUT", "/api/v1/playback/lastfm", body) ?: return null
+        val o = JSONObject(resp)
+        return LastFmStatusDto(
+            serverEnabled = o.optBoolean("server_enabled", false),
+            connected = o.optBoolean("connected", false),
+            username = o.optString("username", ""),
+        )
+    }
+
+    fun deleteLastFmAccount() {
+        request("DELETE", "/api/v1/playback/lastfm")
+    }
+
+    fun flushScrobbles(): ScrobbleFlushResultDto? {
+        val resp = request("POST", "/api/v1/playback/scrobbles/flush", "{}") ?: return null
+        val o = JSONObject(resp)
+        return ScrobbleFlushResultDto(
+            submitted = o.optInt("Submitted", 0),
+            accepted = o.optInt("Accepted", 0),
+            ignored = o.optInt("Ignored", 0),
+            skipped = o.optInt("Skipped", 0),
+        )
     }
 
     private fun parseTracks(items: JSONArray): List<TrackDto> = buildList(items.length()) {

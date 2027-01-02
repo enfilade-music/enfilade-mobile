@@ -287,6 +287,12 @@ private fun EnfiladeApp() {
     var pendingUploadAlbumId by remember { mutableStateOf<String?>(null) }
     var availableUpdate by remember { mutableStateOf<AppRelease?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showLastFmDialog by remember { mutableStateOf(false) }
+    var lastFmStatus by remember { mutableStateOf<org.enfilade.mobile.api.LastFmStatusDto?>(null) }
+    var lastFmUsernameInput by remember { mutableStateOf("") }
+    var lastFmSessionKeyInput by remember { mutableStateOf("") }
+    var lastFmBusy by remember { mutableStateOf(false) }
+    var lastFmMessage by remember { mutableStateOf<String?>(null) }
     var downloadingUpdate by remember { mutableStateOf(false) }
     var updateError by remember { mutableStateOf<String?>(null) }
     var showNowPlaying by remember { mutableStateOf(false) }
@@ -1030,6 +1036,17 @@ private fun EnfiladeApp() {
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                     TextButton(onClick = {
+                                        showLastFmDialog = true
+                                        lastFmMessage = null
+                                        scope.launch {
+                                            runCatching { withContext(Dispatchers.IO) { client.getLastFmStatus() } }
+                                                .onSuccess { lastFmStatus = it }
+                                                .onFailure { lastFmMessage = it.message ?: "Failed to load status" }
+                                        }
+                                    }) {
+                                        Text("Last.fm")
+                                    }
+                                    TextButton(onClick = {
                                         val next = !offlineMode
                                         offlineMode = next
                                         prefs.edit().putBoolean("offline_mode", next).apply()
@@ -1465,6 +1482,17 @@ private fun EnfiladeApp() {
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                     TextButton(onClick = {
+                                        showLastFmDialog = true
+                                        lastFmMessage = null
+                                        scope.launch {
+                                            runCatching { withContext(Dispatchers.IO) { client.getLastFmStatus() } }
+                                                .onSuccess { lastFmStatus = it }
+                                                .onFailure { lastFmMessage = it.message ?: "Failed to load status" }
+                                        }
+                                    }) {
+                                        Text("Last.fm")
+                                    }
+                                    TextButton(onClick = {
                                         val next = !offlineMode
                                         offlineMode = next
                                         prefs.edit().putBoolean("offline_mode", next).apply()
@@ -1899,6 +1927,117 @@ private fun EnfiladeApp() {
             dismissButton = {
                 TextButton(enabled = !downloadingUpdate, onClick = { showUpdateDialog = false }) {
                     Text("Later")
+                }
+            },
+        )
+    }
+
+    if (showLastFmDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!lastFmBusy) showLastFmDialog = false },
+            title = { Text("Last.fm Scrobbling") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val st = lastFmStatus
+                    Text(
+                        when {
+                            st?.connected == true && st.username.isNotBlank() -> "Connected as ${st.username}"
+                            st?.connected == true -> "Connected"
+                            else -> "Not connected"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (st != null && !st.serverEnabled) {
+                        Text(
+                            "Server Last.fm API credentials are not configured.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    OutlinedTextField(
+                        value = lastFmUsernameInput,
+                        onValueChange = { lastFmUsernameInput = it },
+                        label = { Text("Last.fm username (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = lastFmSessionKeyInput,
+                        onValueChange = { lastFmSessionKeyInput = it },
+                        label = { Text("Session key") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (st?.connected == true) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                enabled = !lastFmBusy,
+                                onClick = {
+                                    lastFmBusy = true
+                                    scope.launch {
+                                        runCatching { withContext(Dispatchers.IO) { client.flushScrobbles() } }
+                                            .onSuccess { res ->
+                                                lastFmMessage = if (res != null) {
+                                                    "Flush: ${res.accepted} accepted, ${res.skipped} skipped, ${res.ignored} ignored"
+                                                } else {
+                                                    "Flush returned empty response"
+                                                }
+                                            }
+                                            .onFailure { lastFmMessage = it.message ?: "Flush failed" }
+                                        lastFmBusy = false
+                                    }
+                                },
+                            ) { Text("Flush now") }
+                            TextButton(
+                                enabled = !lastFmBusy,
+                                onClick = {
+                                    lastFmBusy = true
+                                    scope.launch {
+                                        runCatching { withContext(Dispatchers.IO) { client.deleteLastFmAccount() } }
+                                            .onSuccess {
+                                                lastFmStatus = org.enfilade.mobile.api.LastFmStatusDto(
+                                                    serverEnabled = lastFmStatus?.serverEnabled ?: false,
+                                                    connected = false,
+                                                    username = "",
+                                                )
+                                                lastFmMessage = "Unlinked"
+                                            }
+                                            .onFailure { lastFmMessage = it.message ?: "Failed to unlink" }
+                                        lastFmBusy = false
+                                    }
+                                },
+                            ) { Text("Disconnect") }
+                        }
+                    }
+                    lastFmMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !lastFmBusy && lastFmSessionKeyInput.isNotBlank(),
+                    onClick = {
+                        val sk = lastFmSessionKeyInput.trim()
+                        val user = lastFmUsernameInput.trim()
+                        lastFmBusy = true
+                        scope.launch {
+                            runCatching { withContext(Dispatchers.IO) { client.setLastFmAccount(sk, user) } }
+                                .onSuccess { st ->
+                                    if (st != null) lastFmStatus = st
+                                    lastFmSessionKeyInput = ""
+                                    lastFmMessage = "Last.fm account linked"
+                                }
+                                .onFailure { lastFmMessage = it.message ?: "Failed to link Last.fm" }
+                            lastFmBusy = false
+                        }
+                    },
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(enabled = !lastFmBusy, onClick = { showLastFmDialog = false }) {
+                    Text("Close")
                 }
             },
         )
