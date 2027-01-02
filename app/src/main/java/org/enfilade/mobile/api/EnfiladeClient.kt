@@ -47,6 +47,11 @@ data class LastFmStatusDto(
     val username: String = "",
 )
 
+data class ListenBrainzStatusDto(
+    val connected: Boolean,
+    val username: String = "",
+)
+
 data class ScrobbleFlushResultDto(
     val submitted: Int,
     val accepted: Int,
@@ -370,6 +375,54 @@ class EnfiladeClient(
         return runCatching {
             JSONObject(resp).optJSONObject("features")?.optBoolean("lastfm", false) ?: false
         }.getOrDefault(false)
+    }
+
+    fun getServerFeatures(): Set<String> {
+        val resp = request("GET", "/api/v1/server/info") ?: return emptySet()
+        return runCatching {
+            val features = JSONObject(resp).optJSONObject("features") ?: return emptySet()
+            buildSet {
+                val keys = features.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (features.optBoolean(k, false)) add(k)
+                }
+            }
+        }.getOrDefault(emptySet())
+    }
+
+    fun getListenBrainzStatus(): ListenBrainzStatusDto? {
+        val resp = request("GET", "/api/v1/playback/listenbrainz") ?: return null
+        val o = JSONObject(resp)
+        return ListenBrainzStatusDto(
+            connected = o.optBoolean("connected", false),
+            username = o.optString("username", ""),
+        )
+    }
+
+    fun setListenBrainzAccount(token: String, username: String = ""): ListenBrainzStatusDto? {
+        val body = JSONObject().put("token", token).put("username", username).toString()
+        val resp = request("PUT", "/api/v1/playback/listenbrainz", body) ?: return null
+        val o = JSONObject(resp)
+        return ListenBrainzStatusDto(
+            connected = o.optBoolean("connected", false),
+            username = o.optString("username", ""),
+        )
+    }
+
+    fun deleteListenBrainzAccount() {
+        request("DELETE", "/api/v1/playback/listenbrainz")
+    }
+
+    fun flushListenBrainz(): ScrobbleFlushResultDto? {
+        val resp = request("POST", "/api/v1/playback/listenbrainz/flush", "{}") ?: return null
+        val o = JSONObject(resp)
+        return ScrobbleFlushResultDto(
+            submitted = o.optInt("Submitted", 0),
+            accepted = o.optInt("Accepted", 0),
+            ignored = o.optInt("Ignored", 0),
+            skipped = o.optInt("Skipped", 0),
+        )
     }
 
     fun setLastFmAccount(sessionKey: String, username: String = ""): LastFmStatusDto? {

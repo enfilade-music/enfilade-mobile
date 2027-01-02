@@ -288,6 +288,13 @@ private fun EnfiladeApp() {
     var availableUpdate by remember { mutableStateOf<AppRelease?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showLastFmDialog by remember { mutableStateOf(false) }
+    var listenBrainzEnabled by remember { mutableStateOf(false) }
+    var showListenBrainzDialog by remember { mutableStateOf(false) }
+    var lbStatus by remember { mutableStateOf<org.enfilade.mobile.api.ListenBrainzStatusDto?>(null) }
+    var lbUsernameInput by remember { mutableStateOf("") }
+    var lbTokenInput by remember { mutableStateOf("") }
+    var lbBusy by remember { mutableStateOf(false) }
+    var lbMessage by remember { mutableStateOf<String?>(null) }
     var recentHistory by remember { mutableStateOf<List<org.enfilade.mobile.api.SmartPlaylistEntryDto>>(emptyList()) }
     var mostPlayed by remember { mutableStateOf<List<org.enfilade.mobile.api.SmartPlaylistEntryDto>>(emptyList()) }
     var loadingHistory by remember { mutableStateOf(false) }
@@ -567,12 +574,14 @@ private fun EnfiladeApp() {
                 val tracksJob = async(Dispatchers.IO) { client.listAllTracks() }
                 val roleJob = async(Dispatchers.IO) { client.getMeRole() }
                 val lastFmJob = async(Dispatchers.IO) { runCatching { client.isLastFmEnabled() }.getOrDefault(false) }
+                val featuresJob = async(Dispatchers.IO) { runCatching { client.getServerFeatures() }.getOrDefault(emptySet()) }
                 val playlistsJob = async { runCatching { loadPlaylistsAndFavorites() } }
                 val a = albumsJob.await()
                 val t = tracksJob.await()
                 val role = roleJob.await()
                 if (role != null) isAdmin = role == "admin"
                 lastFmEnabled = lastFmJob.await()
+                listenBrainzEnabled = featuresJob.await().contains("listenbrainz")
                 playlistsJob.await()
                 a to t
             }
@@ -1041,6 +1050,19 @@ private fun EnfiladeApp() {
                                     fontWeight = FontWeight.Bold,
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (listenBrainzEnabled) {
+                                        TextButton(onClick = {
+                                            showListenBrainzDialog = true
+                                            lbMessage = null
+                                            scope.launch {
+                                                runCatching { withContext(Dispatchers.IO) { client.getListenBrainzStatus() } }
+                                                    .onSuccess { lbStatus = it }
+                                                    .onFailure { lbMessage = it.message ?: "Failed to load status" }
+                                            }
+                                        }) {
+                                            Text("LB")
+                                        }
+                                    }
                                     if (lastFmEnabled) {
                                         TextButton(onClick = {
                                             showLastFmDialog = true
@@ -1489,6 +1511,19 @@ private fun EnfiladeApp() {
                                     Text("Sort: ${trackSort.label}")
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (listenBrainzEnabled) {
+                                        TextButton(onClick = {
+                                            showListenBrainzDialog = true
+                                            lbMessage = null
+                                            scope.launch {
+                                                runCatching { withContext(Dispatchers.IO) { client.getListenBrainzStatus() } }
+                                                    .onSuccess { lbStatus = it }
+                                                    .onFailure { lbMessage = it.message ?: "Failed to load status" }
+                                            }
+                                        }) {
+                                            Text("LB")
+                                        }
+                                    }
                                     if (lastFmEnabled) {
                                         TextButton(onClick = {
                                             showLastFmDialog = true
@@ -2121,6 +2156,106 @@ private fun EnfiladeApp() {
             },
             dismissButton = {
                 TextButton(enabled = !lastFmBusy, onClick = { showLastFmDialog = false }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+
+    if (showListenBrainzDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!lbBusy) showListenBrainzDialog = false },
+            title = { Text("ListenBrainz Scrobbling") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val st = lbStatus
+                    Text(
+                        when {
+                            st?.connected == true && st.username.isNotBlank() -> "Connected as ${st.username}"
+                            st?.connected == true -> "Connected"
+                            else -> "Not connected"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    OutlinedTextField(
+                        value = lbUsernameInput,
+                        onValueChange = { lbUsernameInput = it },
+                        label = { Text("ListenBrainz username (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = lbTokenInput,
+                        onValueChange = { lbTokenInput = it },
+                        label = { Text("User token") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (st?.connected == true) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                enabled = !lbBusy,
+                                onClick = {
+                                    lbBusy = true
+                                    scope.launch {
+                                        runCatching { withContext(Dispatchers.IO) { client.flushListenBrainz() } }
+                                            .onSuccess { res ->
+                                                lbMessage = if (res != null) {
+                                                    "Flush: ${res.accepted} accepted, ${res.skipped} skipped"
+                                                } else {
+                                                    "Flush returned empty response"
+                                                }
+                                            }
+                                            .onFailure { lbMessage = it.message ?: "Flush failed" }
+                                        lbBusy = false
+                                    }
+                                },
+                            ) { Text("Flush now") }
+                            TextButton(
+                                enabled = !lbBusy,
+                                onClick = {
+                                    lbBusy = true
+                                    scope.launch {
+                                        runCatching { withContext(Dispatchers.IO) { client.deleteListenBrainzAccount() } }
+                                            .onSuccess {
+                                                lbStatus = org.enfilade.mobile.api.ListenBrainzStatusDto(connected = false, username = "")
+                                                lbMessage = "Unlinked"
+                                            }
+                                            .onFailure { lbMessage = it.message ?: "Failed to unlink" }
+                                        lbBusy = false
+                                    }
+                                },
+                            ) { Text("Disconnect") }
+                        }
+                    }
+                    lbMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !lbBusy && lbTokenInput.isNotBlank(),
+                    onClick = {
+                        val tok = lbTokenInput.trim()
+                        val user = lbUsernameInput.trim()
+                        lbBusy = true
+                        scope.launch {
+                            runCatching { withContext(Dispatchers.IO) { client.setListenBrainzAccount(tok, user) } }
+                                .onSuccess { st ->
+                                    if (st != null) lbStatus = st
+                                    lbTokenInput = ""
+                                    lbMessage = "ListenBrainz account linked"
+                                }
+                                .onFailure { lbMessage = it.message ?: "Failed to link ListenBrainz" }
+                            lbBusy = false
+                        }
+                    },
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(enabled = !lbBusy, onClick = { showListenBrainzDialog = false }) {
                     Text("Close")
                 }
             },
